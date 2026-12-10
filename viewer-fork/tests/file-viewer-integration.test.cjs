@@ -938,6 +938,20 @@ test("natural completion keeps once when IINA pauses on the terminal sample befo
  assert.equal(reviewState(h).keptCount,1);
  assert.equal(h.opened.length,1,"the already loaded next item must not be reopened");
 });
+test("pending Review file loaded at native EOF is restarted instead of silently skipped",()=>{
+ const h=bootstrap({autoFileLoaded:false});
+ h.callbacks["review-start"]({path:root});
+ h.core.status.position=100;
+ h.core.status.duration=100;
+ h.callbacks["event:iina.file-loaded"]();
+ assert.deepEqual(h.playerWrites,["seek"],"native restored end position must be reset");
+ assert.equal(h.core.status.position,0);
+ h.callbacks["event:mpv.end-file"]?.();
+ h.core.status.url="file://"+root+"/video10.mp4";
+ h.callbacks["event:iina.file-loaded"]();
+ assert.equal(reviewState(h).entries[0].status,"PENDING",
+   "the restored EOF alone is not proof of watched playback");
+});
 test("terminal observation survives an unpaused unload before payload-free end-file and next load",()=>{
  const h=bootstrap({autoFileLoaded:false});
  h.callbacks["review-start"]({path:root});

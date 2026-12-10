@@ -2986,6 +2986,26 @@ event.on("iina.file-loaded", () => {
      startPosition<=startDuration-Math.max(4,startDuration*0.04))
     reviewFileLoadedBaseline={token:loadedForSeek.token,
       position:startPosition,duration:startDuration};
+  // Native IINA history may restore a PENDING Review item at its exact EOF.
+  // Without a single playback sample, the immediate playlist advance is NOT
+  // evidence that this item was watched. Restart it instead of silently
+  // skipping it, and never manufacture a KEEP for this transition.
+  if(loadedForSeek && loadedForSeek.index===reviewQueue?.cursor &&
+     Number.isFinite(startPosition) && Number.isFinite(startDuration) &&
+     startDuration>0 && startPosition>=startDuration-0.1 &&
+     startPosition<=startDuration+0.1){
+    try{
+      core.seekTo(0);
+      debugLog.log("review.playback.restored_eof_restarted",{
+        cursor:loadedForSeek.index,actualSeconds:startPosition,
+        targetSeconds:startDuration
+      });
+    }catch(error){
+      debugLog.log("review.playback.restored_eof_restart_failed",{
+        cursor:loadedForSeek.index,errorName:error?.name||"Error"
+      },"warn");
+    }
+  }
   if(reviewQueue?.active && !identity.matched){
     const observed=currentPlayerPath();
     const observedIndex=observed?reviewQueue.entries.findIndex(x=>x.path===observed):-1;
