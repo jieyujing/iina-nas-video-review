@@ -2,7 +2,7 @@
 
 **Turn IINA into a lightweight video review workstation.** Browse ordinary local folders or mounted SMB folders, keep or delete videos, resume review progress, and pre-generate Timeline thumbnails as soon as playback loads.
 
-[简体中文](README.md) · **v0.2.88 Beta pre-release** · [GPL-3.0](LICENSE) · [Releases](https://github.com/jieyujing/iina-nas-video-review/releases)
+[简体中文](README.md) · **v0.2.92 Beta pre-release** · [GPL-3.0](LICENSE) · [Releases](https://github.com/jieyujing/iina-nas-video-review/releases)
 
 > [!WARNING]
 > **D permanently removes the current Review video.** The plugin runs `/bin/rm` against a local or SMB pathname, bypassing Trash. Although it verifies the source, folder and file before requesting native confirmation by default (which can be explicitly disabled), it is **not an atomic identity-conditional delete** and is subject to TOCTOU races. Test with disposable media; keep NAS snapshots/backups for SMB sources.
@@ -14,7 +14,8 @@
 | Folder navigation | Bookmark folders, browse files and play directly in IINA |
 | Review queue (v0.2.64 fix) | Natural EOF or scrubbing a verified loaded pending video to the last seconds or exact 100% records KEEP, including when mpv clears the URL before delivering a final time-position update. Stop, middle seeks, unrelated files and stale EOF are excluded. |
 | Full queue browsing | Scroll up/down to load adjacent bounded 120-row windows all the way through the Review queue, without changing playback or KEEP progress |
-| Resume | Save KEEP decisions and queue progress locally; re-verify the original local folder or SMB share on restart |
+| Resume (v0.2.89) | Saves KEEP decisions and queue progress locally; startup only shows saved progress, and explicit Resume re-verifies the original local folder or SMB share |
+| Sidebar auto-collapse (v0.2.90) | The plugin sidebar collapses after 5 seconds without pointer, scroll or keyboard interaction; activity resets the timer |
 | Hotkeys | Video Review: `K` Keep & Next, `D` delete active video; Directory mode: `D` delete selected child folder; `0` open Timeline |
 | Delete confirmation option | Optional persistent Skip delete confirmation switch in Review (off by default); failure dialogs and UNKNOWN safeguards remain in place |
 | Serialized background deletion queue (v0.2.63) | SMB D durably queues the currently loaded video and advances; D-D-D and K remain available during prior deletions. A single worker revalidates the SMB target before each rm. Local D performs an individually confirmed identity re-check and delete. DELETED is recorded only on confirmed success; failure never rewinds playback, UNKNOWN pauses further destructive work without retries. |
@@ -29,7 +30,7 @@
 | Timeline | Prefetch on video load; default 10 min/sample, configurable 1–60; 35 thumbnails per page, no 40-frame total cap |
 | Decode and cache | Serialized FFmpeg jobs, JPEGs stored on the Mac, VideoToolbox preferred for HEVC |
 | Post-delete cleanup | A confirmed SMB D removal queues cleanup of that video's plugin JPEGs; failed jobs retry on IINA startup |
-| Restart recovery | Reconnecting the original SMB share can use a changed local `st_dev`; reopening the sidebar can retry recovery after the share becomes available |
+| Restart recovery | Reconnecting the original SMB share may change local `st_dev`; after the share is available, clicking Resume retries recovery without scanning at startup |
 | Automatic NAS backup | **Enabled by default** for verified SMB Review folders; writes portable state under `.iina-nas-review` after local KEEP, with persistent per-folder pause and safe retry |
 
 ## Requirements

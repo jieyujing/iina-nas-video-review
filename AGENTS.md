@@ -24,3 +24,8 @@ After the implementation and tests pass:
 4. Report the release tag, artifact name, and verification result in the handoff.
 
 Source-only changes are not complete unless the user explicitly asks to defer packaging or release.
+## Mandatory delivery and human IINA acceptance
+
+For every completed code change, **commit, push, package the `.iinaplgz` plugin, and publish a GitHub Release** after automated validation. Do not stop at an uncommitted patch or a successful build. Verify the commit, pushed remote ref, archive contents, release tag, and uploaded asset before reporting completion. Never force-push or overwrite divergent remote history; resolve safely or report the blocker.
+
+The user is the human IINA acceptance tester. The agent must provide precise, reproducible manual testing steps with expected results, including relevant normal and failure cases. Do not claim real IINA playback or multi-instance behavior was verified until the user actually reports the result. Distinguish automated test/build/release completion from pending human acceptance. If any push, package, or release operation is blocked, report its exact status rather than claiming completion.

@@ -28,7 +28,7 @@ const {createDirectoryDelete}=require("./directory-delete.cjs");
 const {createThumbnailOverlay}=require("./thumbnail-overlay.cjs");
 const {createThumbnailGenerator}=require("./thumbnail-generator.cjs");
 const {createCacheCleanupQueue}=require("./cache-cleanup-queue.cjs");
-const {createDebugLogger}=require("./debug-log.cjs");
+const {createDebugLogger,createIINAStateRecorder}=require("./debug-log.cjs");
 
 const FILENAME_BLACKLIST = ['.DS_Store', '.localized'];
 let reviewQueue = null;
@@ -51,6 +51,8 @@ let reviewKMenuItem=null;
 let reviewDMenuItem=null;
 let reviewSessionEpoch=0;
 let sidebarFullscreenEpoch=0;
+let sidebarAutoHideTimer=null;
+const SIDEBAR_AUTO_HIDE_MS=5000;
 let reviewLastEOFToken="";
 // Monotonic ordering for playback observations. Date.now() ties for two
 // events in the same millisecond (a drag seek and the EOF probe), which made
@@ -85,7 +87,7 @@ const SKIP_DELETE_CONFIRM_KEY="nasReviewSkipDeleteConfirmationV1";
 const REVIEW_AUTO_RESUME_SUSPENDED_KEY="nasReviewAutoResumeSuspendedV1";
 let reviewAutoResumeSuspended=false;
 try{reviewAutoResumeSuspended=preferences?.get(REVIEW_AUTO_RESUME_SUSPENDED_KEY)==="true";}
-catch(_){/* Default keeps existing auto-resume behavior. */}
+catch(_){/* Default keeps the saved checkpoint available for explicit Resume. */}
 function setReviewAutoResumeSuspended(suspended){
   if(reviewAutoResumeSuspended===suspended)return true;
   try{
@@ -161,7 +163,11 @@ const debugLog=createDebugLogger({
     try{sidebar.postMessage("debug-event",entry);}catch(_){}
   }
 });
+const iinaStateLog=createIINAStateRecorder({
+  core,mpv,log:(event,data,level)=>debugLog.log(event,data,level)
+});
 debugLog.log("plugin.entry");
+iinaStateLog.capture("plugin_entry");
 // Automatic KEEP depends on these observers; a captured log must show which
 // mpv capability this IINA build actually exposes.
 debugLog.log("plugin.mpv_api",{
@@ -698,9 +704,31 @@ function syncKToLoadedPendingVideo(){
   debugLog.log("review.k.synced_to_loaded_pending",{cursor:index});
   return true;
 }
+function clearSidebarAutoHideTimer(){
+  if(sidebarAutoHideTimer!==null){
+    clearTimeout(sidebarAutoHideTimer);
+    sidebarAutoHideTimer=null;
+  }
+}
+function scheduleSidebarAutoHide(){
+  clearSidebarAutoHideTimer();
+  if(typeof sidebar?.hide!=="function")return;
+  sidebarAutoHideTimer=setTimeout(()=>{
+    sidebarAutoHideTimer=null;
+    try{
+      sidebar.hide();
+      debugLog.log("plugin.sidebar.auto_hidden");
+    }catch(error){
+      debugLog.log("plugin.sidebar.hide_failed",{
+        errorName:error?.name||"Error"
+      },"warn");
+    }
+  },SIDEBAR_AUTO_HIDE_MS);
+}
 function showPluginSidebar(){  try{
     if(typeof sidebar?.show==="function"){
       sidebar.show();
+      scheduleSidebarAutoHide();
       debugLog.log("plugin.sidebar.show_requested");
     }
   }catch(error){
@@ -2885,18 +2913,11 @@ event.on("iina.window-loaded", () => {
   sidebar.onMessage("review-ready", () => {
     showPluginSidebar();
     if(nasBackupEnabled()&&smbCheckpointRecord)scheduleNASBackup();
-    // The first sidebar load may precede Finder re-mounting the SMB share.
-    // Retry only on another explicit sidebar-ready handshake; never poll
-    // or rewrite a failed checkpoint. Concurrent attempts remain coalesced.
-    if(hasPendingCheckpoint() && !reviewAutoResumeSuspended &&
-       !reviewQueue?.active && !reviewResumePending){
-      const record=SMBCheckpoint.hasPending(smbCheckpointRecord)?
-        smbCheckpointRecord:checkpointRecord;
-      debugLog.log("review.resume.auto_attempt",{source:record===smbCheckpointRecord?"smb":"local"});
-      return reviewResume({path:record.root,automatic:true});
-    }
+    // Startup only presents the saved checkpoint. Source verification and
+    // file.list scanning happen after the user explicitly clicks Resume.
     reportReview();
   });
+  sidebar.onMessage("sidebar-activity",()=>scheduleSidebarAutoHide());
   sidebar.onMessage("debug-ready",()=>sidebar.postMessage("debug-snapshot",debugLog.snapshot()));
   sidebar.onMessage("debug-clear",()=>debugLog.clear());
   registerManagedKShortcut();
@@ -2906,6 +2927,8 @@ event.on("iina.window-loaded", () => {
 });
 
 event.on("iina.window-will-close",()=>{
+  iinaStateLog.capture("window_closing");
+  clearSidebarAutoHideTimer();
   thumbnails.close();
 });
 // IINA can collapse its native sidebar as part of the fullscreen layout
@@ -2928,6 +2951,7 @@ event.on("iina.window-fs.changed",(fullscreen)=>{
   }
 });
 event.on("iina.file-loaded", () => {
+  iinaStateLog.capture("file_loaded");
   keepOnVerifiedNextFileLoad(currentPlayerPath());
   thumbnails.onFileLoaded();
   reviewProgressPrevious=null;
@@ -2962,6 +2986,26 @@ event.on("iina.file-loaded", () => {
      startPosition<=startDuration-Math.max(4,startDuration*0.04))
     reviewFileLoadedBaseline={token:loadedForSeek.token,
       position:startPosition,duration:startDuration};
+  // Native IINA history may restore a PENDING Review item at its exact EOF.
+  // Without a single playback sample, the immediate playlist advance is NOT
+  // evidence that this item was watched. Restart it instead of silently
+  // skipping it, and never manufacture a KEEP for this transition.
+  if(loadedForSeek && loadedForSeek.index===reviewQueue?.cursor &&
+     Number.isFinite(startPosition) && Number.isFinite(startDuration) &&
+     startDuration>0 && startPosition>=startDuration-0.1 &&
+     startPosition<=startDuration+0.1){
+    try{
+      core.seekTo(0);
+      debugLog.log("review.playback.restored_eof_restarted",{
+        cursor:loadedForSeek.index,actualSeconds:startPosition,
+        targetSeconds:startDuration
+      });
+    }catch(error){
+      debugLog.log("review.playback.restored_eof_restart_failed",{
+        cursor:loadedForSeek.index,errorName:error?.name||"Error"
+      },"warn");
+    }
+  }
   if(reviewQueue?.active && !identity.matched){
     const observed=currentPlayerPath();
     const observedIndex=observed?reviewQueue.entries.findIndex(x=>x.path===observed):-1;
@@ -3083,6 +3127,7 @@ event.on("mpv.seeking.changed",()=>{
   }catch(_){}
 });
 event.on("mpv.time-pos.changed",()=>{
+  iinaStateLog.sample();
   const loaded=loadedPendingReview();
   // Only the currently loaded media can establish progress evidence; a
   // cleared URL is accepted by reviewEOF, never by this progress observer.
@@ -3160,6 +3205,7 @@ event.on("mpv.eof-reached.changed",()=>{
   }
 });
 event.on("mpv.end-file",(data)=>{
+  iinaStateLog.capture("end_file");
   if(!data?.reason){
     debugLog.log("review.end_file.reason_unavailable");
     // IINA's callback has no end-file payload. Never assume unknown==EOF;
