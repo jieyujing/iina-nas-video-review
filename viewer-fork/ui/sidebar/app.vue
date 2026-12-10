@@ -1,5 +1,7 @@
 <template>
-  <div class="app-container" @focusin="handleReviewFocusIn" @focusout="handleReviewFocusOut">
+  <div class="app-container" @focusin="handleReviewFocusIn" @focusout="handleReviewFocusOut"
+    @pointerdown.capture="markSidebarActivity('pointer')"
+    @wheel.capture.passive="markSidebarActivity('wheel')">
     <!-- Header: + Button and Tabs -->
     <div class="header">
       <button class="add-btn" @click="showAddDialog = true">
@@ -552,7 +554,9 @@ export default {
         "accepted","matched","focused","repeat","next","source","reason","stage",
         "status","outcome","errorName","hasBinding","success",
         "targetSeconds","actualSeconds","paused","attempt","nearEnd",
-        "progressClass","sequence","loadedIndex","loadedStatus","awaitingLoad","canAttach"]);      const clean={};
+        "progressClass","sequence","loadedIndex","loadedStatus","awaitingLoad","canAttach",
+        "scope","hasMedia","positionSeconds","durationSeconds","volume","muted",
+        "speed","idle","playlistPosition","playlistCount","fullscreen","errorCount"]);      const clean={};
       if(!data||typeof data!=="object"||Array.isArray(data))return clean;
       for(const key of Object.keys(data).slice(0,24)){
         if(!allowed.has(key))continue;
@@ -588,6 +592,9 @@ export default {
         id:"ui-"+Date.now()+"-"+(++this.debugSequence),
         at:new Date().toISOString(),source:"ui",level,event,data
       });
+    },
+    markSidebarActivity(source="interaction"){
+      try{window.iina?.postMessage("sidebar-activity",{source});}catch(_){/* Sidebar may be closing. */}
     },
     loadDebugLog(){
       try{
@@ -1045,7 +1052,10 @@ export default {
     this.debugRejectionHandler=()=>this.logDebug("ui.promise.rejected",{},"error");
     window.addEventListener?.("error",this.debugErrorHandler);
     window.addEventListener?.("unhandledrejection",this.debugRejectionHandler);
-    this.reviewKeyHandler=(event)=>this.handleSidebarKeydown(event);
+    this.reviewKeyHandler=(event)=>{
+      this.markSidebarActivity("keyboard");
+      this.handleSidebarKeydown(event);
+    };
     window.addEventListener?.("keydown",this.reviewKeyHandler);
     this.loadTabData();
     if (window.iina) {

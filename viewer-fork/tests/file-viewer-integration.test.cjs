@@ -315,8 +315,11 @@ function bootstrap({keyBindings={},mpvPathFallback=false,iinaListLeadingSlash=fa
    name==="./cache-cleanup-queue.cjs"?require("../src/cache-cleanup-queue.cjs"):
    name==="./thumbnail-generator.cjs"?require("../src/thumbnail-generator.cjs"):require(name),
    setInterval(fn,ms){timers.push({fn,ms,kind:"interval"});return timers.length;},
-   clearInterval(){},setTimeout(fn,ms){timers.push({fn,ms,kind:"timeout"});return timers.length;},
-   clearTimeout(){}});
+   clearInterval(){},setTimeout(fn,ms){
+     const timer={fn,ms,kind:"timeout",cancelled:false,ran:false};
+     timers.push(timer);return timers.length;
+   },
+   clearTimeout(id){const timer=timers[id-1];if(timer)timer.cancelled=true;}});
  callbacks["event:iina.window-loaded"]();
  return {callbacks,messages,opened,keyHandlers,keyPriorities,core:iina.core,store,timers,overlayCalls,overlayEvents,playerWrites,menuItems,menuCalls,sidebarVisibility,mpvFlags,mpvNumbers,deletedPaths,alerts,cachedFiles,cacheRemoved,nasMeta,
    physicalKeyDown:(key,data={isRepeat:false})=>physicalHandlers[mpvKeyCode(key)]?.(data)??false,
@@ -324,9 +327,9 @@ function bootstrap({keyBindings={},mpvPathFallback=false,iinaListLeadingSlash=fa
  };
 }
 function reviewState(h){return h.messages.filter(x=>x.name==="review-state").at(-1).data;}
-function flushTimeouts(h,max=25){
+function flushTimeouts(h,max=25,predicate=()=>true){
  for(let i=0;i<max;i++){
-  const timer=h.timers.find(x=>x.kind==="timeout"&&!x.ran);
+  const timer=h.timers.find(x=>x.kind==="timeout"&&!x.ran&&!x.cancelled&&predicate(x));
   if(!timer)return;
   timer.ran=true;
   timer.fn();
@@ -374,7 +377,7 @@ test("ordinary local folder D deletes only the loaded Review video and advances"
  assert.equal(reviewState(h).entries[0].status,"DELETED");
  assert.equal(h.opened.at(-1),localRoot+"/02-sample.mp4");
 });
-test("IINA sidebar stays open after window/file load and manual video open",()=>{
+test("IINA sidebar reopens after window/file load and manual video open",()=>{
  const h=bootstrap();
  assert.ok(h.sidebarVisibility.includes("show"));
  h.callbacks["event:iina.file-loaded"]();
@@ -382,13 +385,32 @@ test("IINA sidebar stays open after window/file load and manual video open",()=>
  assert.equal(h.sidebarVisibility.at(-1),"show");
  assert.equal(h.sidebarVisibility.includes("hide"),false);
 });
+test("plugin sidebar hides after five seconds without interaction",()=>{
+ const h=bootstrap();
+ const timer=h.timers.find(item=>item.kind==="timeout"&&item.ms===5000);
+ assert.ok(timer,"sidebar auto-hide timer must use the five-second default");
+ assert.equal(h.sidebarVisibility.includes("hide"),false);
+ timer.fn();
+ assert.equal(h.sidebarVisibility.at(-1),"hide");
+});
+test("sidebar activity resets the five-second auto-hide timer",()=>{
+ const h=bootstrap();
+ const initial=h.timers.find(item=>item.kind==="timeout"&&item.ms===5000);
+ assert.ok(initial);
+ assert.equal(typeof h.callbacks["sidebar-activity"],"function");
+ h.callbacks["sidebar-activity"]({source:"pointer"});
+ assert.equal(initial.cancelled,true);
+ assert.equal(h.sidebarVisibility.includes("hide"),false);
+ flushTimeouts(h,25,timer=>timer.ms===5000);
+ assert.equal(h.sidebarVisibility.at(-1),"hide");
+});
 test("fullscreen change re-shows plugin sidebar after native fullscreen hide",()=>{
  const h=bootstrap();
  const baseline=h.sidebarVisibility.filter(x=>x==="show").length;
  h.core.window.fullscreen=true;
  h.callbacks["event:iina.window-fs.changed"]?.(true);
  h.sidebarVisibility.push("native-fullscreen-auto-hide");
- flushTimeouts(h);
+ flushTimeouts(h,25,timer=>timer.ms!==5000);
  assert.equal(h.sidebarVisibility.at(-1),"show",
    "fullscreen transition should end with plugin sidebar shown");
  assert.ok(h.sidebarVisibility.filter(x=>x==="show").length>baseline);
@@ -400,7 +422,7 @@ test("obsolete fullscreen-entry timers cannot override a newer fullscreen-exit e
  h.core.window.fullscreen=false;
  h.callbacks["event:iina.window-fs.changed"]?.(false);
  const count=h.sidebarVisibility.filter(x=>x==="show").length;
- flushTimeouts(h);
+ flushTimeouts(h,25,timer=>timer.ms!==5000);
  assert.equal(h.sidebarVisibility.filter(x=>x==="show").length,count,
    "old delayed fullscreen entry callbacks must not reopen after exit");
 });
@@ -916,6 +938,20 @@ test("natural completion keeps once when IINA pauses on the terminal sample befo
  assert.equal(reviewState(h).keptCount,1);
  assert.equal(h.opened.length,1,"the already loaded next item must not be reopened");
 });
+test("pending Review file loaded at native EOF is restarted instead of silently skipped",()=>{
+ const h=bootstrap({autoFileLoaded:false});
+ h.callbacks["review-start"]({path:root});
+ h.core.status.position=100;
+ h.core.status.duration=100;
+ h.callbacks["event:iina.file-loaded"]();
+ assert.deepEqual(h.playerWrites,["seek"],"native restored end position must be reset");
+ assert.equal(h.core.status.position,0);
+ h.callbacks["event:mpv.end-file"]?.();
+ h.core.status.url="file://"+root+"/video10.mp4";
+ h.callbacks["event:iina.file-loaded"]();
+ assert.equal(reviewState(h).entries[0].status,"PENDING",
+   "the restored EOF alone is not proof of watched playback");
+});
 test("terminal observation survives an unpaused unload before payload-free end-file and next load",()=>{
  const h=bootstrap({autoFileLoaded:false});
  h.callbacks["review-start"]({path:root});
@@ -1326,7 +1362,7 @@ test("SMB KEEP is saved durably and can Resume after plugin reload without autop
  assert.equal(reviewState(restarted).cursor,1);
  assert.equal(restarted.opened.length,0,"Resume must not auto-play or seek");
 });
-test("IINA startup automatically resumes saved SMB Review without bookmark, playback or deletion",async()=>{
+test("IINA startup shows saved SMB Review without scanning until explicit Resume",async()=>{
  const store=new Map();
  const listed=[{filename:"a.mp4",path:"/a.mp4",isDir:false},
    {filename:"b.mp4",path:"/b.mp4",isDir:false}];
@@ -1334,18 +1370,27 @@ test("IINA startup automatically resumes saved SMB Review without bookmark, play
    listOverride:p=>p===nasRoot?listed:[]});
  await first.callbacks["review-start"]({path:nasRoot});
  assert.equal(first.callbacks["review-keep"]({}),true);
+ let restoredScanCalls=0;
  const restored=bootstrap({store,mountOutput:nasMount,
-   listOverride:p=>p===nasRoot?listed:[]});
+   listOverride:p=>{
+     if(p===nasRoot)restoredScanCalls++;
+     return p===nasRoot?listed:[];
+   }});
  assert.equal(restored.opened.length,0);
  await restored.callbacks["review-ready"]();
  const state=reviewState(restored);
- assert.equal(state.active,true);
- assert.equal(state.nasReadOnly,true);
- assert.equal(state.keptCount,1);
- assert.equal(state.cursor,1);
- assert.equal(state.root,nasRoot);
- assert.deepEqual(restored.opened,[],"restoring Review may not change IINA playback");
+ assert.equal(state.active,false);
+ assert.equal(state.resumeAvailable,true);
+ assert.equal(state.resumeKept,1);
+ assert.equal(restoredScanCalls,0,"sidebar startup must not rescan the saved SMB source");
+ assert.deepEqual(restored.opened,[],"startup must not change IINA playback");
  assert.equal(restored.deletedPaths.length,0);
+ await restored.callbacks["review-resume"]({path:nasRoot});
+ assert.equal(restoredScanCalls,1,"explicit Resume must verify the saved SMB source");
+ assert.equal(reviewState(restored).active,true);
+ assert.equal(reviewState(restored).nasReadOnly,true);
+ assert.equal(reviewState(restored).cursor,1);
+ assert.equal(reviewState(restored).root,nasRoot);
  const saved=store.get("nasSMBReviewCheckpointV1");
  await restored.callbacks["review-ready"]();
  assert.equal(store.get("nasSMBReviewCheckpointV1"),saved,
@@ -1481,6 +1526,7 @@ test("Mac reboot and SMB remount restore pending KEEP when stat device id change
  const rebooted=bootstrap({store,mountOutput:nasMount,mountDevice:66,
    listOverride:p=>p===nasRoot?listed:[]});
  await rebooted.callbacks["review-ready"]();
+ await rebooted.callbacks["review-resume"]({path:nasRoot});
  const state=reviewState(rebooted);
  assert.equal(state.active,true,"resume must not be blocked by volatile SMB device id");
  assert.equal(state.keptCount,1);
@@ -1507,7 +1553,7 @@ test("Mac reboot still refuses different SMB share or root inode even if mount p
  assert.equal(reviewState(rebooted).resumeAvailable,true);
  assert.equal(store.get("nasSMBReviewCheckpointV1"),original);
 });
-test("reopening sidebar after mounting SMB retries a failed startup recovery without losing KEEP",async()=>{
+test("explicit Resume after mounting SMB recovers the saved queue without losing KEEP",async()=>{
  const store=new Map();
  const listed=[{filename:"a.mp4",path:"/a.mp4",isDir:false},
    {filename:"b.mp4",path:"/b.mp4",isDir:false}];
@@ -1525,14 +1571,17 @@ test("reopening sidebar after mounting SMB retries a failed startup recovery wit
  assert.equal(store.get("nasSMBReviewCheckpointV1"),original);
  network.value=nasMount;
  await rebooted.callbacks["review-ready"]();
+ assert.equal(reviewState(rebooted).active,false,
+   "sidebar reopen must only show the saved queue");
+ await rebooted.callbacks["review-resume"]({path:nasRoot});
  assert.equal(reviewState(rebooted).active,true,
-   "sidebar reopen after remount must retry the same saved queue");
+   "explicit Resume after remount must retry the same saved queue");
  assert.equal(reviewState(rebooted).keptCount,1);
  assert.equal(reviewState(rebooted).cursor,1);
  assert.deepEqual(rebooted.opened,[]);
  assert.deepEqual(rebooted.deletedPaths,[]);
 });
-test("automatic SMB startup refuses changed mount and retains checkpoint for later retry",async()=>{
+test("explicit SMB Resume refuses changed mount and retains checkpoint for later retry",async()=>{
  const store=new Map();
  const listed=[{filename:"a.mp4",path:"/a.mp4",isDir:false},
    {filename:"b.mp4",path:"/b.mp4",isDir:false}];
@@ -1547,11 +1596,12 @@ test("automatic SMB startup refuses changed mount and retains checkpoint for lat
  await restarted.callbacks["review-ready"]();
  assert.equal(reviewState(restarted).active,false);
  assert.equal(reviewState(restarted).resumeAvailable,true);
+ await restarted.callbacks["review-resume"]({path:nasRoot});
  assert.match(reviewState(restarted).error,/Resume blocked/i);
  assert.deepEqual(restarted.opened,[]);
  assert.equal(store.get("nasSMBReviewCheckpointV1"),snapshot);
 });
-test("startup marks missing SMB media DELETED and keeps previous KEEP, without executing rm",async()=>{
+test("explicit SMB Resume marks missing media DELETED and keeps previous KEEP, without executing rm",async()=>{
  const store=new Map();
  const oldRows=["a.mp4","b.mp4","c.mp4"].map(filename=>({
    filename,path:"/"+filename,isDir:false
@@ -1564,6 +1614,7 @@ test("startup marks missing SMB media DELETED and keeps previous KEEP, without e
  const restored=bootstrap({store,mountOutput:nasMount,
    listOverride:p=>p===nasRoot?[oldRows[0],oldRows[2]]:[]});
  await restored.callbacks["review-ready"]();
+ await restored.callbacks["review-resume"]({path:nasRoot});
  const state=reviewState(restored);
  assert.equal(state.active,true);
  assert.equal(state.keptCount,1);
@@ -1582,6 +1633,7 @@ test("startup marks missing SMB media DELETED and keeps previous KEEP, without e
  const reloaded=bootstrap({store,mountOutput:nasMount,
    listOverride:p=>p===nasRoot?[oldRows[0],oldRows[2]]:[]});
  await reloaded.callbacks["review-ready"]();
+ await reloaded.callbacks["review-resume"]({path:nasRoot});
  assert.equal(reviewState(reloaded).keptCount,1);
  assert.equal(reviewState(reloaded).cursor,2);
  assert.equal(reviewState(reloaded).entries[1].status,"DELETED");
@@ -1613,6 +1665,7 @@ test("resume skips reserved UNKNOWN and PAUSED entries to reattach to already lo
  restored.core.status.url="file://"+nasRoot+"/third.mkv";
  restored.callbacks["event:iina.file-loaded"]();
  await restored.callbacks["review-ready"]();
+ await restored.callbacks["review-resume"]({path:nasRoot});
  const state=reviewState(restored);
  assert.equal(state.cursor,2,"resume can reattach to the next unreserved media");
  assert.equal(state.playbackMatched,true);
@@ -1635,6 +1688,7 @@ test("End & Exit Review preserves UNKNOWN and checkpoint, prevents auto-resume, 
  const h=bootstrap({store,mountOutput:nasMount,confirmAll:true,
    experimentalDeleteMock:true,listOverride:p=>p===nasRoot?rows:[]});
  await h.callbacks["review-ready"]();
+ await h.callbacks["review-resume"]({path:nasRoot});
  assert.equal(reviewState(h).deleteQueueUnknown,1);
  const checkpoint=store.get("nasSMBReviewCheckpointV1");
  assert.equal(h.callbacks["review-end-and-exit"]({}),true);
@@ -1669,6 +1723,7 @@ test("End & Exit followed by Discard with UNKNOWN explicitly refuses and preserv
  const h=bootstrap({store,mountOutput:nasMount,confirmAll:true,
    experimentalDeleteMock:true,listOverride:p=>p===nasRoot?rows:[]});
  await h.callbacks["review-ready"]();
+ await h.callbacks["review-resume"]({path:nasRoot});
  assert.equal(reviewState(h).deleteQueueUnknown,1);
  assert.equal(h.callbacks["review-end-and-exit"]({}),true);
  const saved=store.get("nasSMBReviewCheckpointV1");
@@ -1726,6 +1781,7 @@ test("confirmed cancellation of paused jobs exits without deletion or clearing c
    name:"sample.mkv",index:0,binding,queueKey:"old"}]}));
  const h=bootstrap({store,mountOutput:nasMount,confirmAll:true,listOverride:p=>p===nasRoot?rows:[]});
  await h.callbacks["review-ready"]();
+ await h.callbacks["review-resume"]({path:nasRoot});
  const resumedCheckpoint=store.get("nasSMBReviewCheckpointV1");
  h.callbacks["review-cancel-unissued-and-exit"]();
  assert.equal(JSON.parse(store.get("nasSMBVideoDeleteQueueV1")).jobs[0].status,"CANCELLED");
@@ -1745,6 +1801,7 @@ test("cancellation preserves UNKNOWN and refuses to exit",async()=>{
  store.set("nasSMBVideoDeleteQueueV1",JSON.stringify({version:1,jobs:[job("running",0,"RUNNING"),job("waiting",1,"QUEUED")]}));
  const h=bootstrap({store,mountOutput:nasMount,confirmAll:true,listOverride:p=>p===nasRoot?rows:[]});
  await h.callbacks["review-ready"]();
+ await h.callbacks["review-resume"]({path:nasRoot});
  h.callbacks["review-cancel-unissued-and-exit"]();
  assert.deepEqual(JSON.parse(store.get("nasSMBVideoDeleteQueueV1")).jobs.map(j=>j.status),["UNKNOWN","CANCELLED"]);
  assert.equal(reviewState(h).active,true);
@@ -1782,6 +1839,7 @@ test("restart with queue UNKNOWN retains last Review cursor and reconciles witho
  const restarted=bootstrap({store,mountOutput:nasMount,
    experimentalDeleteMock:true,listOverride:path=>path===nasRoot?rows:[]});
  await restarted.callbacks["review-ready"]();
+ await restarted.callbacks["review-resume"]({path:nasRoot});
  const before=reviewState(restarted);
  assert.equal(before.cursor,1,
    "an UNKNOWN job must not silently rewind the saved active Review cursor");
@@ -1828,6 +1886,7 @@ test("restart UNKNOWN whose original video was already KEEP can be acknowledged 
  const restarted=bootstrap({store,mountOutput:nasMount,confirmAll:true,
    experimentalDeleteMock:true,listOverride:p=>p===nasRoot?rows:[]});
  await restarted.callbacks["review-ready"]();
+ await restarted.callbacks["review-resume"]({path:nasRoot});
  assert.equal(reviewState(restarted).entries[0].status,"UNKNOWN",
    "overlay must display the unresolved queued task");
  assert.equal(JSON.parse(store.get("nasSMBReviewCheckpointV1")).entries[0].status,"KEEP");
@@ -1860,6 +1919,7 @@ test("missing KEEP target can be manually reconciled without losing KEEP or retr
    experimentalDeleteMock:true,multiDeleteFiles:[nasRoot+"/z-next.mkv"],
    listOverride:p=>p===nasRoot?rows:[]});
  await restarted.callbacks["review-ready"]();
+ await restarted.callbacks["review-resume"]({path:nasRoot});
  const result=await restarted.callbacks["review-delete-test-acknowledge-unknown"]({});
  assert.equal(result.status,"ACKNOWLEDGED",result.reason);
  assert.equal(result.missingSkipped,false,"a saved KEEP decision must not be changed into DELETED");
@@ -1886,6 +1946,7 @@ test("UNKNOWN reconciliation source mismatch stays blocked but does not corrupt 
  const h=bootstrap({store,mountOutput:nasMount,experimentalDeleteMock:true,
    confirmAll:true,listOverride:p=>p===nasRoot?rows:[]});
  await h.callbacks["review-ready"]();
+ await h.callbacks["review-resume"]({path:nasRoot});
  const result=await h.callbacks["review-delete-test-acknowledge-unknown"]({});
  assert.equal(result.status,"REFUSED");
  assert.equal(result.reason,"QUEUE_SOURCE_CHANGED");
@@ -1925,6 +1986,7 @@ test("UNKNOWN queue job with missing target can reconcile without legacy journal
    multiDeleteFiles:[nasRoot+"/z-next.mkv"],
    listOverride:path=>path===nasRoot?rows:[]});
  await reloaded.callbacks["review-ready"]();
+ await reloaded.callbacks["review-resume"]({path:nasRoot});
  const before=reviewState(reloaded);
  assert.equal(before.entries[0].status,"UNKNOWN");
  assert.equal(before.deleteQueueBlocked,true);
@@ -1962,6 +2024,7 @@ test("matching legacy UNKNOWN journal and durable task both clear on explicit co
  const restarted=bootstrap({store,mountOutput:nasMount,experimentalDeleteMock:true,
    listOverride:path=>path===nasRoot?rows:[]});
  await restarted.callbacks["review-ready"]();
+ await restarted.callbacks["review-resume"]({path:nasRoot});
  const result=await restarted.callbacks[
    "review-delete-test-acknowledge-unknown"]({});
  assert.equal(result.status,"ACKNOWLEDGED");
@@ -1993,6 +2056,7 @@ test("crash after rm exit zero reconciles a RUNNING queue task without reissuing
    rmFailureButTargetMissing:true,initialMediaExists:false,
    listOverride:p=>p===nasRoot?rows:[]});
  await reloaded.callbacks["review-ready"]();
+ await reloaded.callbacks["review-resume"]({path:nasRoot});
  assert.equal(reviewState(reloaded).entries[0].status,"DELETED");
  assert.equal(reviewState(reloaded).deletedCount,1);
  assert.equal(reviewState(reloaded).deleteQueueBlocked,false);
@@ -2019,6 +2083,7 @@ test("SMB resume automatically resolves old UNKNOWN for an absent same-cursor fi
    initialMediaExists:false,
    listOverride:p=>p===nasRoot?oldRows:[]});
  await restarted.callbacks["review-ready"]();
+ await restarted.callbacks["review-resume"]({path:nasRoot});
  const state=reviewState(restarted);
  assert.equal(state.active,true);
  assert.equal(state.cursor,1);
@@ -2048,6 +2113,7 @@ test("SMB resume keeps UNKNOWN locked when prior target exists on the verified s
    experimentalDeleteMock:true,initialMediaExists:true,
    listOverride:p=>p===nasRoot?listed:[]});
  await restarted.callbacks["review-ready"]();
+ await restarted.callbacks["review-resume"]({path:nasRoot});
  assert.equal(reviewState(restarted).active,true);
  assert.equal(reviewState(restarted).deleteRecoveryPending,true);
  assert.equal(reviewState(restarted).cursor,1,
@@ -2059,7 +2125,7 @@ test("SMB resume keeps UNKNOWN locked when prior target exists on the verified s
  assert.deepEqual(restarted.deletedPaths,[]);
  assert.deepEqual(restarted.opened,[]);
 });
-test("closing Review during asynchronous auto-resume cannot resurrect the old queue",async()=>{
+test("closing Review before explicit Resume cannot resurrect the old queue",async()=>{
  const store=new Map();
  const listed=[{filename:"a.mp4",path:"/a.mp4",isDir:false},
    {filename:"b.mp4",path:"/b.mp4",isDir:false}];
@@ -2070,9 +2136,8 @@ test("closing Review during asynchronous auto-resume cannot resurrect the old qu
  const before=store.get("nasSMBReviewCheckpointV1");
  const restarted=bootstrap({store,mountOutput:nasMount,
    listOverride:p=>p===nasRoot?listed:[]});
- const restoring=restarted.callbacks["review-ready"]();
+ await restarted.callbacks["review-ready"]();
  restarted.callbacks["review-exit"]({});
- await restoring;
  assert.equal(reviewState(restarted).active,false);
  assert.deepEqual(restarted.opened,[]);
  assert.equal(store.get("nasSMBReviewCheckpointV1"),before,
@@ -2101,13 +2166,27 @@ test("unexpected SMB inventory blocks auto-resume but can be retried after resto
  assert.equal(reviewState(recovered).keptCount,1);
  assert.deepEqual(recovered.opened,[]);
 });
-test("automatic startup restores local test checkpoint with no playback mutation",async()=>{
+test("local startup shows saved Review without scanning until explicit Resume",async()=>{
  const store=new Map();
  const original=bootstrap({store});
  original.callbacks["review-start"]({path:root});
  assert.equal(original.callbacks["review-keep"]({}),true);
- const newInstance=bootstrap({store});
+ let restoredScanCalls=0;
+ const newInstance=bootstrap({store,listOverride:p=>{
+   if(p===root)restoredScanCalls++;
+   return p===root?[
+     {filename:"video10.mp4",path:"/video10.mp4",isDir:false},
+     {filename:"video2.mp4",path:"/video2.mp4",isDir:false}
+   ]:[];
+ }});
  await newInstance.callbacks["review-ready"]();
+ assert.equal(reviewState(newInstance).active,false);
+ assert.equal(reviewState(newInstance).resumeAvailable,true);
+ assert.equal(reviewState(newInstance).resumeKept,1);
+ assert.equal(restoredScanCalls,0);
+ assert.deepEqual(newInstance.opened,[]);
+ await newInstance.callbacks["review-resume"]({path:root});
+ assert.equal(restoredScanCalls,1);
  assert.equal(reviewState(newInstance).active,true);
  assert.equal(reviewState(newInstance).keptCount,1);
  assert.equal(reviewState(newInstance).cursor,1);
@@ -3368,7 +3447,7 @@ test("debug clear removes backend replay history without stopping normal playbac
  assert.equal(saved.cursor,1);
  assert.deepEqual(h.opened,[root+"/video2.mp4",root+"/video10.mp4"]);
 });
-test("relaunch auto-attaches to IINA history without playback commands",async()=>{
+test("relaunch attaches to IINA history only after explicit Resume",async()=>{
   const store=new Map();
   const first=bootstrap({store});
   first.callbacks["review-start"]({path:root});
@@ -3379,6 +3458,8 @@ test("relaunch auto-attaches to IINA history without playback commands",async()=
   fresh.core.status.position=22.5;
   fresh.core.status.paused=true;
   await fresh.callbacks["review-ready"]({});
+  assert.equal(reviewState(fresh).active,false);
+  await fresh.callbacks["review-resume"]({path:root});
   assert.equal(reviewState(fresh).resumeAvailable,true);
   assert.equal(reviewState(fresh).resumeKept,1);
   assert.equal(reviewState(fresh).resumeSource,root);
@@ -3387,7 +3468,7 @@ test("relaunch auto-attaches to IINA history without playback commands",async()=
   assert.deepEqual(reviewState(fresh).entries.map(x=>x.status),["KEEP","PENDING"]);
   assert.equal(fresh.core.status.position,22.5);
   assert.equal(fresh.core.status.paused,true);
-  assert.equal(fresh.timers.filter(t=>t.kind==="timeout").length,0);
+  assert.equal(fresh.timers.filter(t=>t.kind==="timeout"&&!t.cancelled&&t.ms!==5000).length,0);
   assert.equal("restoreState" in reviewState(fresh),false);
   const event=fresh.messages.filter(x=>x.name==="debug-event").map(x=>x.data)
     .find(x=>x.event==="review.resume.attached");
@@ -3636,7 +3717,7 @@ test("Resume attaches to already-open IINA history item without opening, seeking
  assert.equal(h.core.status.paused,true);
  assert.equal(h.core.audio.id,3);
  assert.equal(h.core.subtitle.id,6);
- assert.equal(h.timers.filter(t=>t.kind==="timeout").length,0);
+ assert.equal(h.timers.filter(t=>t.kind==="timeout"&&!t.cancelled&&t.ms!==5000).length,0);
  assert.deepEqual(reviewState(h).entries.map(e=>e.status),["KEEP","PENDING"]);
  assert.equal(JSON.parse(store.get("nasReviewCheckpointV1")).version,4);
  assert.equal("playback" in JSON.parse(store.get("nasReviewCheckpointV1")),false);
