@@ -554,7 +554,9 @@ export default {
         "accepted","matched","focused","repeat","next","source","reason","stage",
         "status","outcome","errorName","hasBinding","success",
         "targetSeconds","actualSeconds","paused","attempt","nearEnd",
-        "progressClass","sequence","loadedIndex","loadedStatus","awaitingLoad","canAttach"]);      const clean={};
+        "progressClass","sequence","loadedIndex","loadedStatus","awaitingLoad","canAttach",
+        "scope","hasMedia","positionSeconds","durationSeconds","volume","muted",
+        "speed","idle","playlistPosition","playlistCount","fullscreen","errorCount"]);      const clean={};
       if(!data||typeof data!=="object"||Array.isArray(data))return clean;
       for(const key of Object.keys(data).slice(0,24)){
         if(!allowed.has(key))continue;

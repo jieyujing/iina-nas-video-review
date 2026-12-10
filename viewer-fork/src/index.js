@@ -28,7 +28,7 @@ const {createDirectoryDelete}=require("./directory-delete.cjs");
 const {createThumbnailOverlay}=require("./thumbnail-overlay.cjs");
 const {createThumbnailGenerator}=require("./thumbnail-generator.cjs");
 const {createCacheCleanupQueue}=require("./cache-cleanup-queue.cjs");
-const {createDebugLogger}=require("./debug-log.cjs");
+const {createDebugLogger,createIINAStateRecorder}=require("./debug-log.cjs");
 
 const FILENAME_BLACKLIST = ['.DS_Store', '.localized'];
 let reviewQueue = null;
@@ -163,7 +163,11 @@ const debugLog=createDebugLogger({
     try{sidebar.postMessage("debug-event",entry);}catch(_){}
   }
 });
+const iinaStateLog=createIINAStateRecorder({
+  core,mpv,log:(event,data,level)=>debugLog.log(event,data,level)
+});
 debugLog.log("plugin.entry");
+iinaStateLog.capture("plugin_entry");
 // Automatic KEEP depends on these observers; a captured log must show which
 // mpv capability this IINA build actually exposes.
 debugLog.log("plugin.mpv_api",{
@@ -2923,6 +2927,7 @@ event.on("iina.window-loaded", () => {
 });
 
 event.on("iina.window-will-close",()=>{
+  iinaStateLog.capture("window_closing");
   clearSidebarAutoHideTimer();
   thumbnails.close();
 });
@@ -2946,6 +2951,7 @@ event.on("iina.window-fs.changed",(fullscreen)=>{
   }
 });
 event.on("iina.file-loaded", () => {
+  iinaStateLog.capture("file_loaded");
   keepOnVerifiedNextFileLoad(currentPlayerPath());
   thumbnails.onFileLoaded();
   reviewProgressPrevious=null;
@@ -3101,6 +3107,7 @@ event.on("mpv.seeking.changed",()=>{
   }catch(_){}
 });
 event.on("mpv.time-pos.changed",()=>{
+  iinaStateLog.sample();
   const loaded=loadedPendingReview();
   // Only the currently loaded media can establish progress evidence; a
   // cleared URL is accepted by reviewEOF, never by this progress observer.
@@ -3178,6 +3185,7 @@ event.on("mpv.eof-reached.changed",()=>{
   }
 });
 event.on("mpv.end-file",(data)=>{
+  iinaStateLog.capture("end_file");
   if(!data?.reason){
     debugLog.log("review.end_file.reason_unavailable");
     // IINA's callback has no end-file payload. Never assume unknown==EOF;
