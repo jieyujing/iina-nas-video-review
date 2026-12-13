@@ -9,7 +9,7 @@ const nasRoot="/Volumes/Movies/Review";
 const nasMount="//user@nas.local/Movies on /Volumes/Movies (smbfs, nodev, nosuid, mounted by user)";
 const mockCacheRoot="/tmp/Library/Caches/com.colliderli.iina/nas-review-generated";
 const mockCacheHash="0123456789abcdef0123456789abcdef";
-function bootstrap({keyBindings={},mpvPathFallback=false,iinaListLeadingSlash=false,store=new Map(),persistFail=false,failSyncOn=null,listOverride=null,mountOutput="",seekDoesNothing=false,pauseDoesNothing=false,withThumbnailOverlay=false,withMenu=false,autoFileLoaded=true,clock=null,experimentalDeleteMock=false,confirmAll=false,rmDeferred=null,multiDeleteFiles=null,directoryDeleteMock=false,unloadPlayerOnDelete=false,failNextPlaybackOnDelete=false,rmFailureStatus=null,rmFailureStderr="",rmFailureButTargetMissing=false,staleExistsAfterDelete=false,stalePostcheckAll=false,failQueuePersistAfterRm=false,initialMediaExists=true,rmTargetPath=nasRoot+"/sample.mkv",localDeleteRoot="",localDeleteTarget="",nestedParentSymlink=false,simulateTimelineCache=false,cacheCleanupFails=false,mountDevice=18,mountRootInode=23,nasSidecarFiles=null,nasSidecarWriteFails=false}={}){
+function bootstrap({keyBindings={},mpvPathFallback=false,iinaListLeadingSlash=false,store=new Map(),persistFail=false,failSyncOn=null,listOverride=null,mountOutput="",seekDoesNothing=false,pauseDoesNothing=false,withThumbnailOverlay=false,withMenu=false,autoFileLoaded=true,clock=null,experimentalDeleteMock=false,confirmAll=false,rmDeferred=null,multiDeleteFiles=null,directoryDeleteMock=false,unloadPlayerOnDelete=false,failNextPlaybackOnDelete=false,rmFailureStatus=null,rmFailureStderr="",rmFailureButTargetMissing=false,staleExistsAfterDelete=false,stalePostcheckAll=false,failQueuePersistAfterRm=false,initialMediaExists=true,rmTargetPath=nasRoot+"/sample.mkv",localDeleteRoot="",localDeleteTarget="",nestedParentSymlink=false,simulateTimelineCache=false,cacheCleanupFails=false,mountDevice=18,mountRootInode=23,nasSidecarFiles=null,nasSidecarWriteFails=false,overrideStat=null}={}){
  const source=fs.readFileSync(Path.join(__dirname,"../src/index.js"),"utf8")
    .replace(/import VIDEO_EXTENSIONS from 'video-extensions';/, "const VIDEO_EXTENSIONS=['mp4','mkv','avi','mov','webm'];")
    .replace(/import Path from "path-browserify"/,"const Path=require('node:path').posix;");
@@ -152,6 +152,10 @@ function bootstrap({keyBindings={},mpvPathFallback=false,iinaListLeadingSlash=fa
       return mockCacheRoot;
     },
     exec(command,args){
+      if(command==="/usr/bin/stat" && overrideStat){
+        const result=overrideStat(String(args[2]));
+        if(result)return Promise.resolve(result);
+      }
       if(localDeleteRoot && command==="/usr/bin/stat"&&
          args[1]==="%p|%d|%i|%z|%m"){
         const path=String(args[2]);
@@ -3875,4 +3879,54 @@ test("UNKNOWN inspector verifies only the original binding and does not unlock D
  assert.equal(reviewState(h).deleteQueueBlocked,true);
  assert.equal(h.store.get("nasSMBVideoDeleteQueueV1"),raw);
  assert.deepEqual(h.deletedPaths,[]);
+});
+
+test("detached UNKNOWN can be acknowledged in IINA without changing Review or deleting files",async()=>{
+ const initial=bootstrap({mountOutput:nasMount,experimentalDeleteMock:true,
+   listOverride:()=>[{filename:"sample.mkv",path:"/sample.mkv",isDir:false}]});
+ await initial.callbacks["review-start"]({path:nasRoot});
+ const saved=initial.store.get("nasSMBReviewCheckpointV1");
+ const binding=JSON.parse(saved).mountBinding;
+ const job={id:"target",status:"UNKNOWN",root:nasRoot,path:nasRoot+"/sample.mkv",
+   index:0,name:"sample.mkv",binding,queueKey:"old"};
+ const raw=JSON.stringify({version:1,jobs:[job]});
+ const h=bootstrap({store:new Map([["nasSMBVideoDeleteQueueV1",raw],["nasSMBReviewCheckpointV1",saved]]),
+   mountOutput:nasMount,experimentalDeleteMock:true});
+ await h.callbacks["review-ready"]();
+ assert.equal(reviewState(h).active,false);
+ assert.equal((await h.callbacks["review-inspect-delete-target"]({id:"target"})).status,"PATH_PRESENT");
+ assert.equal(h.store.get("nasSMBVideoDeleteQueueV1"),raw);
+ assert.equal((await h.callbacks["review-reconcile-detached-delete"]({id:"target"})).status,"ACKNOWLEDGED");
+ assert.equal(JSON.parse(h.store.get("nasSMBVideoDeleteQueueV1")).jobs[0].status,"RECONCILED");
+ assert.equal(h.store.get("nasSMBReviewCheckpointV1"),saved);
+ assert.deepEqual(h.deletedPaths,[]);
+});
+
+test("detached UNKNOWN distinguishes missing source folders from unverified errors and refuses changes",async()=>{
+ const initial=bootstrap({mountOutput:nasMount,experimentalDeleteMock:true,
+   listOverride:()=>[{filename:"sample.mkv",path:"/sample.mkv",isDir:false}]});
+ await initial.callbacks["review-start"]({path:nasRoot});
+ const saved=initial.store.get("nasSMBReviewCheckpointV1");
+ const binding=JSON.parse(saved).mountBinding;
+ const job={id:"target",status:"UNKNOWN",root:nasRoot,path:nasRoot+"/sample.mkv",
+   index:0,name:"sample.mkv",binding,queueKey:"old"};
+ const raw=JSON.stringify({version:1,jobs:[job]});
+ const spawn=(overrideStat,extra={})=>bootstrap({
+   store:new Map([["nasSMBVideoDeleteQueueV1",raw],["nasSMBReviewCheckpointV1",saved]]),
+   mountOutput:nasMount,confirmAll:true,overrideStat,...extra});
+ const denial=spawn(path=>path===nasRoot?{status:1,stderr:"Permission denied"}:null);
+ assert.equal((await denial.callbacks["review-reconcile-detached-delete"]({id:"target"})).status,"TARGET_UNVERIFIED");
+ assert.equal(denial.store.get("nasSMBVideoDeleteQueueV1"),raw);
+ let inspections=0;
+ const vanished=spawn(path=>path===nasRoot?{status:1,stderr:"No such file or directory"}:null);
+ assert.equal((await vanished.callbacks["review-inspect-delete-target"]({id:"target"})).status,"PATH_ABSENT");
+ assert.equal((await vanished.callbacks["review-reconcile-detached-delete"]({id:"target"})).status,"ACKNOWLEDGED");
+ assert.equal(JSON.parse(vanished.store.get("nasSMBVideoDeleteQueueV1")).jobs[0].reason,"OBSERVED_MISSING");
+ assert.equal(vanished.store.get("nasSMBReviewCheckpointV1"),saved);
+ assert.deepEqual(vanished.deletedPaths,[]);
+ const race=spawn(path=>path===nasRoot&&++inspections===1?{status:1,stderr:"No such file or directory"}:null,
+   {experimentalDeleteMock:true});
+ assert.equal((await race.callbacks["review-reconcile-detached-delete"]({id:"target"})).status,"VERIFICATION_CHANGED");
+ assert.equal(race.store.get("nasSMBVideoDeleteQueueV1"),raw);
+ assert.deepEqual(race.deletedPaths,[]);
 });

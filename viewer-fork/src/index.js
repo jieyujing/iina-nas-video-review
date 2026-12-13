@@ -979,8 +979,11 @@ async function testReviewSourceProbe(root){
   }
   return {allowed:false,reason:"local_source_changed"};
 }
-async function testStatOne(path){
+async function testStatOne(path,{allowMissing=false}={}){
   const result=await utils.exec("/usr/bin/stat",["-f","%p|%d|%i|%z|%m",path]);
+  if(allowMissing && result?.status===1 &&
+     /(?:^|: )No such file or directory$/.test(String(result.stderr||"").trim()))
+    return {type:"missing",identity:""};
   if(result?.status!==0)throw new Error("StatUnavailable");
   const fields=String(result.stdout||"").trim().split("|");
   if(fields.length!==5 || !fields.every(x=>/^\d+$/.test(x)))
@@ -2125,6 +2128,99 @@ async function reviewDelete(){
     }
   }
 }
+function reconcileMatchingLegacyJournal(job){
+  // A matching legacy journal may still be UNKNOWN from the same issued
+  // task. Explicit recovery must release BOTH locks, never overwrite a
+  // different task's journal or pretend a mismatched old journal is UNKNOWN.
+  try{
+    const raw=preferences?.get(TEST_DELETE_JOURNAL_KEY);
+    const old=raw?JSON.parse(raw):null;
+    if(old?.queueId===job.id && old.cursor===job.index &&
+       old.mountIdentity===job.binding &&
+       ["UNKNOWN","ISSUED"].includes(old.state)){
+      const updated={...old,state:"MANUALLY_RECONCILED"};
+      preferences.set(TEST_DELETE_JOURNAL_KEY,JSON.stringify(updated));
+      preferences.sync();
+      const checked=JSON.parse(preferences.get(TEST_DELETE_JOURNAL_KEY)||"null");
+      if(checked?.id!==old.id || checked.state!=="MANUALLY_RECONCILED")
+        throw Error("JOURNAL_READBACK_FAILED");
+    }
+    return true;
+  }catch(_){return false;}
+}
+function findUnknownVideoJob(id){
+  return typeof id==="string"?videoDeleteQueue?.snapshot().jobs.find(job=>
+    job.id===id&&job.status==="UNKNOWN"):null;
+}
+async function inspectDetachedDeleteTarget(job){
+  if(!job)return {status:"NOT_FOUND"};
+  const proof=await testMountProbe(job.root).catch(()=>null);
+  if(!proof?.allowed)return {status:"MOUNT_UNAVAILABLE"};
+  if(proof.binding!==job.binding)return {status:"MOUNT_CHANGED"};
+  if(!job.root.startsWith(proof.mountPoint+"/")&&job.root!==proof.mountPoint)
+    return {status:"TARGET_UNVERIFIED"};
+  const segments=job.path.slice(proof.mountPoint.length+1).split("/");
+  if(!job.path.startsWith(job.root+"/")||segments.some(part=>
+      !part||part==="."||part===".."||/[\u0000-\u001f\u007f]/.test(part)))
+    return {status:"TARGET_UNVERIFIED"};
+  try{
+    let path=proof.mountPoint;
+    const mountStat=await testStatOne(path);
+    if(mountStat.type!=="dir")return {status:"TARGET_UNVERIFIED"};
+    const device=mountStat.identity.split("|")[1];
+    const chain=[mountStat.identity.split("|").slice(0,3).join("|")];
+    let status="PATH_PRESENT";
+    for(let i=0;i<segments.length;i++){
+      path+="/"+segments[i];
+      const last=i===segments.length-1;
+      const observed=await testStatOne(path,{allowMissing:true});
+      if(observed.type==="missing"){
+        chain.push("missing:"+i);
+        status="PATH_ABSENT";
+        break;
+      }
+      if(observed.type!==(last?"file":"dir")||observed.identity.split("|")[1]!==device)
+        return {status:"TARGET_UNVERIFIED"};
+      chain.push(last?observed.identity:observed.identity.split("|").slice(0,3).join("|"));
+    }
+    const after=await testMountProbe(job.root);
+    if(!after.allowed||after.binding!==proof.binding||after.mountPoint!==proof.mountPoint)
+      return {status:"MOUNT_CHANGED"};
+    return {status,fingerprint:chain.join(";")};
+  }catch(_){return {status:"TARGET_UNVERIFIED"};}
+}
+let detachedDeleteRecoveryBusy=false;
+async function reviewDetachedDeleteReconcile(data){
+  const job=findUnknownVideoJob(data?.id);
+  if(!job)return {status:"NOT_FOUND"};
+  const snapshot=videoDeleteQueue.snapshot();
+  if(detachedDeleteRecoveryBusy||activeDeleteRequest||!snapshot.healthy||snapshot.processing||
+     snapshot.jobs.some(row=>row.status==="RUNNING"||row.status==="QUEUED"))
+    return {status:"BUSY"};
+  detachedDeleteRecoveryBusy=true;
+  try{
+    const first=await inspectDetachedDeleteTarget(job);
+    if(!["PATH_PRESENT","PATH_ABSENT"].includes(first.status))
+      return {status:first.status};
+    const observed=first.status==="PATH_ABSENT"?"原路径目前不存在":"原路径目前仍有文件";
+    let confirmed=false;
+    try{confirmed=utils.ask("在原 SMB 共享上，"+observed+"。\n\n"+job.path+
+      "\n\n只确认观察结果并结案？这不证明先前删除是否成功，不会删除或重试，也不会改动 KEEP。")===true;}
+    catch(_){return {status:"CONFIRMATION_UNAVAILABLE"};}
+    if(!confirmed)return {status:"CANCELLED"};
+    const second=await inspectDetachedDeleteTarget(job);
+    const latest=findUnknownVideoJob(job.id);
+    if(!latest||latest.path!==job.path||latest.root!==job.root||latest.binding!==job.binding||
+       second.status!==first.status||second.fingerprint!==first.fingerprint)
+      return {status:"VERIFICATION_CHANGED"};
+    if(!reconcileMatchingLegacyJournal(job)||
+       !videoDeleteQueue.reconcileUnknown(job.id,{verified:true,absent:first.status==="PATH_ABSENT"}))
+      return {status:"JOURNAL_UNAVAILABLE"};
+    deleteQueueNotice="旧记录已核对：只记录当时的路径状态，未执行删除或重试。";
+    reportReview();
+    return {status:"ACKNOWLEDGED"};
+  }finally{detachedDeleteRecoveryBusy=false;}
+}
 async function acknowledgeDurableQueueUnknown(job){
   // A queue job cannot be reconciled using the legacy one-slot rm journal:
   // that journal may already describe a different, later video.
@@ -2219,23 +2315,8 @@ async function acknowledgeDurableQueueUnknown(job){
     try{onReviewMissingReconciled({path:job.path,cursor:job.index});}
     catch(_){return {status:"REFUSED",reason:"MISSING_PROGRESS_UNAVAILABLE"};}
   }
-  // A matching legacy journal may still be UNKNOWN from the same issued
-  // task. Explicit recovery must release BOTH locks, never overwrite a
-  // different task's journal or pretend a mismatched old journal is UNKNOWN.
-  try{
-    const raw=preferences?.get(TEST_DELETE_JOURNAL_KEY);
-    const old=raw?JSON.parse(raw):null;
-    if(old?.queueId===job.id && old.cursor===job.index &&
-       old.mountIdentity===job.binding &&
-       ["UNKNOWN","ISSUED"].includes(old.state)){
-      const updated={...old,state:"MANUALLY_RECONCILED"};
-      preferences.set(TEST_DELETE_JOURNAL_KEY,JSON.stringify(updated));
-      preferences.sync();
-      const checked=JSON.parse(preferences.get(TEST_DELETE_JOURNAL_KEY)||"null");
-      if(checked?.id!==old.id || checked.state!=="MANUALLY_RECONCILED")
-        throw Error("JOURNAL_READBACK_FAILED");
-    }
-  }catch(_){return {status:"REFUSED",reason:"LEGACY_JOURNAL_UNAVAILABLE"};}
+  if(!reconcileMatchingLegacyJournal(job))
+    return {status:"REFUSED",reason:"LEGACY_JOURNAL_UNAVAILABLE"};
   if(!videoDeleteQueue.reconcileUnknown(job.id,{
     verified:true,absent:!first.present
   }))return {status:"REFUSED",reason:"QUEUE_JOURNAL_UNAVAILABLE"};
@@ -2992,6 +3073,19 @@ event.on("iina.window-loaded", () => {
     }
     const result={id:job?.id||null,status};
     sidebar.postMessage("review-inspect-delete-result",result);
+    return result;
+  });
+  sidebar.onMessage("review-inspect-delete-target",async data=>{
+    const job=findUnknownVideoJob(data?.id);
+    const observed=await inspectDetachedDeleteTarget(job);
+    const result={id:typeof data?.id==="string"?data.id:null,status:observed.status};
+    sidebar.postMessage("review-inspect-delete-target-result",result);
+    return result;
+  });
+  sidebar.onMessage("review-reconcile-detached-delete",async data=>{
+    const result=await reviewDetachedDeleteReconcile(data);
+    sidebar.postMessage("review-reconcile-detached-delete-result",{
+      id:typeof data?.id==="string"?data.id:null,...result});
     return result;
   });
   sidebar.onMessage("review-end-and-exit",()=>{

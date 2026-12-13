@@ -43,17 +43,21 @@
             @click="resumeReview(folder.root)">{{ folder.root.split('/').pop() }} · KEEP {{ folder.kept }}/{{ folder.total }}</button>
         </div>
       </div>
+      <p v-if="!showDebugLog && detachedRecoveryNotice" class="resume-banner" role="status">{{ detachedRecoveryNotice }}</p>
       <section v-if="!showDebugLog && reviewState.deleteRecoveryPending" class="resume-banner">
         <button class="review-switch" :aria-expanded="showDeleteRecovery"
           @click="showDeleteRecovery=!showDeleteRecovery">待核对删除{{ reviewState.deleteRecoveryJobs?.length ? ' · '+reviewState.deleteRecoveryJobs.length+' 条' : '' }}</button>
         <div v-if="showDeleteRecovery">
-          <p>核对不会删除文件或重试任务。仍可浏览和标记 KEEP。</p>
+          <p>可直接在 IINA 核对原路径并结案，无需返回原 Review。不会删除、重试或修改 KEEP。</p>
           <p v-if="!reviewState.deleteRecoveryJobs?.length">旧日志没有可独立定位的条目。请在原 Review 中核对；无法定位时不要重新删除。</p>
           <div v-for="job in reviewState.deleteRecoveryJobs" :key="job.id" class="delete-recovery-item">
             <p><strong>原目录：</strong>{{ job.root }}<br><strong>原文件：</strong>{{ job.path.split('/').pop() }}</p>
             <p class="delete-recovery-path">{{ job.path }}</p>
             <div class="debug-actions">
-              <button class="review-switch" @click="inspectDeleteRecovery(job.id)">检查原 SMB 挂载</button>
+              <button class="review-switch" :disabled="detachedRecoveryBusyId===job.id"
+                @click="inspectDetachedTarget(job.id)">检查原文件状态</button>
+              <button v-if="['PATH_PRESENT','PATH_ABSENT'].includes(detachedRecoveryStates[job.id])" class="review-switch"
+                :disabled="!!detachedRecoveryBusyId" @click="reconcileDetachedTarget(job.id)">确认结果并结案…</button>
               <button v-if="job.canReconcile" class="review-switch" @click="acknowledgeUnknownDelete(job.id)">我已在 Finder 核对，确认结果…</button>
               <button v-else-if="savedReviewFolders.some(folder=>folder.root===job.root)" class="review-switch"
                 :disabled="reviewPending || reviewSwitchBusy" @click="openFolderReview(job.root,null,false)">打开原 Review</button>
@@ -335,6 +339,9 @@ export default {
       reviewMode: false,
       showDeleteRecovery:false,
       deleteRecoveryChecks:{},
+      detachedRecoveryStates:{},
+      detachedRecoveryBusyId:null,
+      detachedRecoveryNotice:"",
       directoryMode: false,
       directorySelected: null,
       directoryDeleting: false,
@@ -751,6 +758,21 @@ export default {
         this.reviewError="无法发送目录切换请求。";
       }
     },
+    inspectDetachedTarget(id){
+      if(!window.iina?.postMessage || this.detachedRecoveryBusyId ||
+         !this.reviewState.deleteRecoveryJobs?.some(job=>job.id===id))return;
+      this.detachedRecoveryNotice="";
+      this.detachedRecoveryStates[id]="CHECKING";
+      this.deleteRecoveryChecks[id]="正在核对原 SMB 路径…";
+      window.iina.postMessage("review-inspect-delete-target",{id});
+    },
+    reconcileDetachedTarget(id){
+      if(!window.iina?.postMessage||this.detachedRecoveryBusyId||
+         !["PATH_PRESENT","PATH_ABSENT"].includes(this.detachedRecoveryStates[id])||
+         !this.reviewState.deleteRecoveryJobs?.some(job=>job.id===id))return;
+      this.detachedRecoveryBusyId=id;
+      window.iina.postMessage("review-reconcile-detached-delete",{id});
+    },
     inspectDeleteRecovery(id){
       if(!window.iina?.postMessage ||
          !this.reviewState.deleteRecoveryJobs?.some(job=>job.id===id))return;
@@ -1149,6 +1171,38 @@ export default {
     window.addEventListener?.("keydown",this.reviewKeyHandler);
     this.loadTabData();
     if (window.iina) {
+      window.iina.onMessage("review-inspect-delete-target-result",data=>{
+        if(!this.reviewState.deleteRecoveryJobs?.some(job=>job.id===data?.id))return;
+        this.detachedRecoveryStates[data.id]=data.status;
+        this.deleteRecoveryChecks[data.id]=({
+          PATH_PRESENT:"原 SMB 共享已核实，原路径目前仍有文件。这不证明它是原来的文件。",
+          PATH_ABSENT:"原 SMB 共享已核实，原路径目前不存在。这不等于上次删除成功。",
+          MOUNT_UNAVAILABLE:"原 SMB 共享未挂载或不可用。挂载原共享后再试。",
+          MOUNT_CHANGED:"挂载身份已变更。请重新挂载原共享，不要重试删除。",
+          TARGET_UNVERIFIED:"无法可靠判断原路径状态（权限、链接或连接异常）。记录仍锁定。"
+        })[data.status]||"目前找不到这条未核实记录。";
+      });
+      window.iina.onMessage("review-reconcile-detached-delete-result",data=>{
+        if(data?.id!==this.detachedRecoveryBusyId)return;
+        this.detachedRecoveryBusyId=null;
+        if(data.status==="ACKNOWLEDGED"){
+          this.detachedRecoveryNotice="旧记录已核对结案。未删除或重试，KEEP 进度不变。";
+          if(this.reviewState.deleteRecoveryPending)
+            this.detachedRecoveryNotice+="还有其他记录待核对。";
+          return;
+        }
+        if(data.status==="CANCELLED"){
+          this.deleteRecoveryChecks[data.id]="已取消，日志未改变。";
+          return;
+        }
+        this.detachedRecoveryStates[data.id]=data.status;
+        this.deleteRecoveryChecks[data.id]="未结案："+({
+          VERIFICATION_CHANGED:"确认前后路径状态不一致，请重新检查。",
+          JOURNAL_UNAVAILABLE:"无法保存核对日志，删除保持锁定。",
+          BUSY:"另一个操作还在进行，请稍后重试。",
+          MOUNT_UNAVAILABLE:"原共享当前不可用。"
+        })[data.status]||"未结案，记录保持锁定；请重新检查。";
+      });
       window.iina.onMessage("review-inspect-delete-result",data=>{
         if(!this.reviewState.deleteRecoveryJobs?.some(job=>job.id===data?.id))return;
         this.deleteRecoveryChecks[data.id]=({

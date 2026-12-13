@@ -1315,3 +1315,19 @@ test("one-click folder action and independent UNKNOWN inspector send separate co
  assert.equal(h.sent.at(-1).data.path,b);
  assert.ok(!h.sent.some(m=>m.name==="review-delete"||m.name==="review-delete-test-acknowledge-unknown"));
 });
+
+test("detached reconciliation remains unavailable until original path is inspected",()=>{
+ const h=mount();h.definition.mounted.call(h.state);
+ const root="/Volumes/NAS/A";
+ h.handlers["review-state"]({active:false,deleteRecoveryPending:true,
+   deleteRecoveryJobs:[{id:"old",root,path:root+"/a.mp4",canReconcile:false}]});
+ h.state.reconcileDetachedTarget("old");
+ assert.ok(!h.sent.some(m=>m.name==="review-reconcile-detached-delete"));
+ h.state.inspectDetachedTarget("old");
+ assert.equal(h.sent.at(-1).name,"review-inspect-delete-target");
+ h.handlers["review-inspect-delete-target-result"]({id:"old",status:"PATH_ABSENT"});
+ h.state.reconcileDetachedTarget("old");
+ assert.equal(h.sent.at(-1).name,"review-reconcile-detached-delete");
+ h.handlers["review-reconcile-detached-delete-result"]({id:"old",status:"ACKNOWLEDGED"});
+ assert.match(h.state.detachedRecoveryNotice,/未删除或重试/);
+});
