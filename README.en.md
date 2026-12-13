@@ -2,7 +2,7 @@
 
 **Turn IINA into a lightweight video review workstation.** Browse ordinary local folders or mounted SMB folders, keep or delete videos, resume review progress, and pre-generate Timeline thumbnails as soon as playback loads.
 
-[简体中文](README.md) · **v0.2.93 Beta pre-release** · [GPL-3.0](LICENSE) · [Releases](https://github.com/jieyujing/iina-nas-video-review/releases)
+[简体中文](README.md) · **v0.2.94 Beta pre-release** · [GPL-3.0](LICENSE) · [Releases](https://github.com/jieyujing/iina-nas-video-review/releases)
 
 Multiple folders retain separate Review checkpoints; select one in the sidebar. Only one Review plays at a time. UNKNOWN deletion records remain intact and block new deletes without blocking non-destructive Review. Running or paused deletions still block starting a new Review.
 

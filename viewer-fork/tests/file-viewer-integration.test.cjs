@@ -3829,3 +3829,50 @@ test("two verified SMB folders retain their own KEEP decisions across restarts",
  assert.equal(reviewState(n).keptCount,1);
  assert.deepEqual(n.deletedPaths,[]);
 });
+
+test("folder action switches active Review and resumes the saved directory without changing KEEP",async()=>{
+ const b="/private/tmp/iina-nas-review-fixture-other";
+ const h=bootstrap({listOverride:()=>["a.mp4","b.mp4"].map(filename=>({filename,path:"/"+filename,isDir:false}))});
+ await h.callbacks["review-start"]({path:root});
+ h.callbacks["review-keep"]({});
+ await h.callbacks["review-open-folder"]({path:b});
+ assert.equal(reviewState(h).root,b);
+ assert.equal(reviewState(h).keptCount,0);
+ await h.callbacks["review-open-folder"]({path:root});
+ assert.equal(reviewState(h).root,root);
+ assert.equal(reviewState(h).keptCount,1);
+ assert.equal(h.opened.at(-1),root+"/b.mp4");
+ assert.deepEqual(h.deletedPaths,[]);
+});
+
+test("independent UNKNOWN inspector reports unmounted SMB without changing the deletion journal",async()=>{
+ const job={id:"orphan",status:"UNKNOWN",root:nasRoot,path:nasRoot+"/old.mp4",
+   index:0,name:"old.mp4",binding:"old-binding",queueKey:"old"};
+ const raw=JSON.stringify({version:1,jobs:[job]});
+ const store=new Map([["nasSMBVideoDeleteQueueV1",raw]]);
+ const h=bootstrap({store});
+ await h.callbacks["review-ready"]();
+ assert.equal(reviewState(h).deleteRecoveryJobs[0].root,nasRoot);
+ const result=await h.callbacks["review-inspect-delete"]({id:"orphan"});
+ assert.equal(result.status,"MOUNT_UNAVAILABLE");
+ assert.equal(store.get("nasSMBVideoDeleteQueueV1"),raw);
+ assert.deepEqual(h.deletedPaths,[]);
+});
+
+test("UNKNOWN inspector verifies only the original binding and does not unlock D",async()=>{
+ const initial=bootstrap({mountOutput:nasMount,experimentalDeleteMock:true,
+   listOverride:()=>[{filename:"sample.mkv",path:"/sample.mkv",isDir:false}]});
+ await initial.callbacks["review-start"]({path:nasRoot});
+ const binding=JSON.parse(initial.store.get("nasSMBReviewCheckpointV1")).mountBinding;
+ const job={id:"target",status:"UNKNOWN",root:nasRoot,path:nasRoot+"/sample.mkv",
+   index:0,name:"sample.mkv",binding,queueKey:"old"};
+ const raw=JSON.stringify({version:1,jobs:[job]});
+ const h=bootstrap({store:new Map([["nasSMBVideoDeleteQueueV1",raw]]),mountOutput:nasMount});
+ await h.callbacks["review-ready"]();
+ const result=await h.callbacks["review-inspect-delete"]({id:"target"});
+ assert.equal(result.status,"MOUNT_VERIFIED");
+ assert.equal((await h.callbacks["review-inspect-delete"]({id:"other",path:nasRoot})).status,"NOT_FOUND");
+ assert.equal(reviewState(h).deleteQueueBlocked,true);
+ assert.equal(h.store.get("nasSMBVideoDeleteQueueV1"),raw);
+ assert.deepEqual(h.deletedPaths,[]);
+});

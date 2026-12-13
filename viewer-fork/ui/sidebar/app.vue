@@ -7,7 +7,12 @@
       <button class="add-btn" @click="showAddDialog = true">
         <span class="icon">+</span>
       </button>
-      <button v-if="activeTab && !reviewMode && !directoryMode" class="review-switch" :disabled="!!selectedSavedReview || reviewPending || reviewSwitchBusy" @click="startReview">Review</button>
+      <button v-if="activeTab && !reviewMode && !directoryMode && !selectedSavedReview" class="review-switch"
+        :disabled="!!selectedSavedReview || reviewPending || reviewSwitchBusy" @click="startReview">Review</button>
+      <button v-if="activeTab && !reviewMode && !directoryMode && selectedSavedReview" class="review-switch"
+        :disabled="reviewPending || reviewSwitchBusy" @click="openFolderReview(activeTab.currentPath)">
+        {{ folderReviewLabel(activeTab.currentPath) }}
+      </button>
       <button v-if="activeTab && !reviewMode" class="review-switch" @click="toggleDirectoryMode">{{ directoryMode ? "Video mode" : "Directory mode" }}</button>
       <button v-if="reviewMode" class="review-switch" :disabled="reviewSwitchBusy" @click="exitReview">Folders</button>
       <button class="review-switch" @click="showDebugLog=!showDebugLog">{{ showDebugLog ? 'Back' : 'Logs' }}</button>
@@ -20,6 +25,10 @@
           @dblclick.stop="onTabDoubleClick(tab)"
         >
           <span class="tab-name">{{ tab.name }}</span>
+          <button v-if="!directoryMode" type="button" class="review-switch tab-review-action"
+            :disabled="reviewPending || reviewSwitchBusy || (reviewState.active && reviewState.root===tab.currentPath)"
+            :title="tab.currentPath" @click.stop="openFolderReview(tab.currentPath,tab.id)"
+            @dblclick.stop>{{ folderReviewLabel(tab.currentPath) }}</button>
           <span class="close-btn" @click.stop="removeTab(index)" @dblclick.stop>×</span>
         </div>
       </div>
@@ -34,9 +43,25 @@
             @click="resumeReview(folder.root)">{{ folder.root.split('/').pop() }} · KEEP {{ folder.kept }}/{{ folder.total }}</button>
         </div>
       </div>
-      <div v-if="!showDebugLog && reviewState.deleteRecoveryPending && !reviewState.active" class="resume-warning" role="status">
-        有未核实的删除记录。仍可返回 Folders 并 Review 其他目录；删除保持暂停，不会重试。
-      </div>
+      <section v-if="!showDebugLog && reviewState.deleteRecoveryPending" class="resume-banner">
+        <button class="review-switch" :aria-expanded="showDeleteRecovery"
+          @click="showDeleteRecovery=!showDeleteRecovery">待核对删除{{ reviewState.deleteRecoveryJobs?.length ? ' · '+reviewState.deleteRecoveryJobs.length+' 条' : '' }}</button>
+        <div v-if="showDeleteRecovery">
+          <p>核对不会删除文件或重试任务。仍可浏览和标记 KEEP。</p>
+          <p v-if="!reviewState.deleteRecoveryJobs?.length">旧日志没有可独立定位的条目。请在原 Review 中核对；无法定位时不要重新删除。</p>
+          <div v-for="job in reviewState.deleteRecoveryJobs" :key="job.id" class="delete-recovery-item">
+            <p><strong>原目录：</strong>{{ job.root }}<br><strong>原文件：</strong>{{ job.path.split('/').pop() }}</p>
+            <p class="delete-recovery-path">{{ job.path }}</p>
+            <div class="debug-actions">
+              <button class="review-switch" @click="inspectDeleteRecovery(job.id)">检查原 SMB 挂载</button>
+              <button v-if="job.canReconcile" class="review-switch" @click="acknowledgeUnknownDelete(job.id)">我已在 Finder 核对，确认结果…</button>
+              <button v-else-if="savedReviewFolders.some(folder=>folder.root===job.root)" class="review-switch"
+                :disabled="reviewPending || reviewSwitchBusy" @click="openFolderReview(job.root,null,false)">打开原 Review</button>
+            </div>
+            <p v-if="deleteRecoveryChecks[job.id]" role="status">{{ deleteRecoveryChecks[job.id] }}</p>
+          </div>
+        </div>
+      </section>
       <div v-if="!reviewMode && !showDebugLog && displayedSavedReview" class="resume-banner">
         <template v-if="reviewState.autoResumeSuspended && !showSavedReviewDetails">
           <strong>Review 已结束 · 进度已保存</strong>
@@ -155,7 +180,7 @@
           UNKNOWN：请先在 Finder 核对原文件；不会自动重删。
         </p>
         <button v-if="reviewState.active && reviewState.deletionSupported && reviewState.deleteRecoveryPending"
-          class="review-switch" @click="acknowledgeUnknownDelete">
+          class="review-switch" @click="acknowledgeUnknownDelete()">
           Reconcile queued UNKNOWN…
         </button>
         <button v-if="reviewState.active || reviewState.phase==='COMPLETE'" class="review-switch"
@@ -308,6 +333,8 @@ export default {
       tabs: [],
       tabClickTimerId: null,
       reviewMode: false,
+      showDeleteRecovery:false,
+      deleteRecoveryChecks:{},
       directoryMode: false,
       directorySelected: null,
       directoryDeleting: false,
@@ -697,6 +724,39 @@ export default {
         window.iina?.postMessage("review-input-focus",{focused:false});
       }
     },
+    folderReviewLabel(root){
+      const saved=this.savedReviewFolders.find(folder=>folder.root===root);
+      return saved?'继续 · KEEP '+saved.kept+'/'+saved.total:'开始 Review';
+    },
+    openFolderReview(root,tabId=null,play=true){
+      if(!this.isSupportedResumeSource(root)||this.reviewPending||this.reviewSwitchBusy||
+         !window.iina?.postMessage)return;
+      if(tabId!==null)this.activeTabId=tabId;
+      this.resetReviewBrowsing();
+      this.reviewMode=true;
+      this.reviewPending=true;
+      this.reviewError="正在切换 Review…";
+      this.clearReviewTimer();
+      this.reviewTimerId=setTimeout(()=>{
+        if(this.reviewPending){
+          this.reviewPending=false;
+          this.reviewError="IINA 插件未响应，请返回目录后重试。";
+        }
+      },this.reviewRecursive?120000:10000);
+      try{
+        window.iina.postMessage("review-open-folder",{path:root,recursive:this.reviewRecursive===true,play});
+      }catch(_){
+        this.clearReviewTimer();
+        this.reviewPending=false;
+        this.reviewError="无法发送目录切换请求。";
+      }
+    },
+    inspectDeleteRecovery(id){
+      if(!window.iina?.postMessage ||
+         !this.reviewState.deleteRecoveryJobs?.some(job=>job.id===id))return;
+      this.deleteRecoveryChecks[id]="正在检查原 SMB 挂载…";
+      window.iina.postMessage("review-inspect-delete",{id});
+    },
     startReview(){
       if(!this.activeTab||this.reviewSwitchBusy)return;
       if(this.selectedSavedReview){
@@ -856,11 +916,11 @@ export default {
     resumePausedDeletes(){
       window.iina?.postMessage("review-resume-paused-deletes",{});
     },
-    acknowledgeUnknownDelete(){
+    acknowledgeUnknownDelete(id=null){
       if(!this.reviewMode || !this.reviewState.active ||
          !this.reviewState.deletionSupported || !window.iina?.postMessage)return;
       this.logDebug("ui.delete.unknown_reconcile_requested");
-      window.iina.postMessage("review-delete-test-acknowledge-unknown",{});
+      window.iina.postMessage("review-delete-test-acknowledge-unknown",typeof id==="string"?{id}:{});
     },
     cancelUnissuedAndExit(){
       window.iina?.postMessage("review-cancel-unissued-and-exit",{});
@@ -1089,6 +1149,14 @@ export default {
     window.addEventListener?.("keydown",this.reviewKeyHandler);
     this.loadTabData();
     if (window.iina) {
+      window.iina.onMessage("review-inspect-delete-result",data=>{
+        if(!this.reviewState.deleteRecoveryJobs?.some(job=>job.id===data?.id))return;
+        this.deleteRecoveryChecks[data.id]=({
+          MOUNT_UNAVAILABLE:"原 SMB 共享未挂载或不可用。请先在 Finder 挂载原共享，再检查一次。",
+          MOUNT_CHANGED:"这里挂载的不是原 SMB 共享。请确认服务器、共享名和挂载位置，不要继续删除。",
+          MOUNT_VERIFIED:"已验证是原 SMB 共享。请在 Finder 对照上方原文件路径；此检查没有确认文件是否已删除。"
+        })[data.status]||"这条记录已不存在，请刷新 Review 状态。";
+      });
       window.iina.onMessage("review-cancel-exit-complete", () => {
         this.exitReview(true);
       });
@@ -1244,6 +1312,9 @@ export default {
           deletePlaybackReady:data.deletePlaybackReady===true,
           skipDeleteConfirmation:data.skipDeleteConfirmation===true,
           deleteRecoveryPending:data.deleteRecoveryPending===true,
+          deleteRecoveryJobs:Array.isArray(data.deleteRecoveryJobs)?data.deleteRecoveryJobs.filter(job=>
+            typeof job?.id==="string" && this.isSupportedResumeSource(job.root) &&
+            typeof job.path==="string" && job.path.startsWith(job.root+"/")):[],
           deleteInFlight:data.deleteInFlight===true,
           deleteQueuePending:Number.isInteger(data.deleteQueuePending)?data.deleteQueuePending:0,
           deleteQueuePaused:Number.isInteger(data.deleteQueuePaused)?data.deleteQueuePaused:0,
@@ -1851,4 +1922,7 @@ export default {
     }
   }
 }
+ .tab-review-action { font-size: 0.75rem; padding: 2px 6px; margin-inline: 5px; }
+ .delete-recovery-item { border-top: 1px solid rgba(127,127,127,.35); margin-top: 8px; padding-top: 4px; }
+ .delete-recovery-path { overflow-wrap: anywhere; user-select: text; }
 </style>

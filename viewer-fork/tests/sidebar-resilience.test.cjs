@@ -1296,3 +1296,22 @@ test("sidebar offers folder switching and separate resume while an UNKNOWN journ
  assert.equal(h.sent.at(-1).name,"review-resume");
  assert.equal(h.sent.at(-1).data.path,a);
 });
+
+test("one-click folder action and independent UNKNOWN inspector send separate commands",()=>{
+ const a="/Volumes/NAS/A", b="/Volumes/NAS/B";
+ const h=mount({savedTabs:JSON.stringify([{id:1,name:"B",path:b,currentPath:b}])});
+ h.definition.mounted.call(h.state);
+ h.handlers["review-state"]({active:false,resumeAvailable:true,resumeSource:a,
+   resumeFolders:[{root:a,kind:"smb",kept:1,total:2}],deleteRecoveryPending:true,
+   deleteRecoveryJobs:[{id:"old",root:a,path:a+"/a.mp4",canReconcile:false}],
+   reviewSwitchBlocked:false});
+ assert.match(h.state.folderReviewLabel(a),/KEEP 1\/2/);
+ h.state.inspectDeleteRecovery("old");
+ assert.equal(h.sent.at(-1).name,"review-inspect-delete");
+ h.handlers["review-inspect-delete-result"]({id:"old",status:"MOUNT_UNAVAILABLE"});
+ assert.match(h.state.deleteRecoveryChecks.old,/未挂载/);
+ h.state.openFolderReview(b,1);
+ assert.equal(h.sent.at(-1).name,"review-open-folder");
+ assert.equal(h.sent.at(-1).data.path,b);
+ assert.ok(!h.sent.some(m=>m.name==="review-delete"||m.name==="review-delete-test-acknowledge-unknown"));
+});

@@ -627,6 +627,12 @@ function reportReview(error = "") {
     deletionSupported:queue?.active===true &&
       (queue?.nasReadOnly===true || queue?.sourceKind==="local"),
     deleteRecoveryPending:deleteRecoveryPending || projection.hasUnknown,
+    deleteRecoveryJobs:jobs.filter(job=>job.status==="UNKNOWN").map(job=>({
+      id:job.id,root:job.root,path:job.path,
+      canReconcile:queue?.active===true && queue.nasReadOnly===true &&
+        queue.root===job.root && queue.nasBinding===job.binding &&
+        queue.entries?.[job.index]?.path===job.path
+    })),
     deleteQueueBlocked,deleteQueuePending:queued.size,
     deleteQueueStatus,deleteQueueCanClose,
     deleteQueueRunning,deleteQueueWaiting,
@@ -2240,9 +2246,12 @@ async function acknowledgeDurableQueueUnknown(job){
     missingSkipped:!first.present && originalEntryStatus!=="KEEP",
     missingObserved:!first.present && originalEntryStatus==="KEEP"};
 }
-async function reviewAcknowledgeUnknown(){
+async function reviewAcknowledgeUnknown(data){
+  const askedForJob=typeof data?.id==="string";
   const unknown=videoDeleteQueue?.snapshot().jobs.find(job=>
-    job.status==="UNKNOWN" && job.root===reviewQueue?.root);
+    job.status==="UNKNOWN" && job.root===reviewQueue?.root &&
+    (!askedForJob || data.id===job.id));
+  if(askedForJob && !unknown)return {status:"REFUSED",reason:"QUEUE_SOURCE_CHANGED"};
   const result=unknown?await acknowledgeDurableQueueUnknown(unknown):
     await smbDelete.acknowledgeUnknown();
   const sourceLabel=isLocalReview()?"local folder":"SMB share";
@@ -2945,6 +2954,46 @@ event.on("iina.window-loaded", () => {
     return true;
   };
   sidebar.onMessage("review-exit", exitReviewSession);
+  sidebar.onMessage("review-open-folder",async data=>{
+    const root=Nas.normalize(data?.path)||Review.normalizeRoot(data?.path);
+    if(!root || reviewSwitchBlocked() || nasProbePending || reviewResumePending){
+      reportReview("Cannot switch Review while a folder check or deletion is pending.");
+      return false;
+    }
+    if(reviewQueue?.active && reviewQueue.root===root){
+      reportReview();
+      return true;
+    }
+    if(reviewQueue && !exitReviewSession())return false;
+    if(!hasPendingCheckpoint(root))
+      return reviewStart({path:root,recursive:data?.recursive===true,multiFolder:true});
+    await reviewResume({path:root});
+    // Only the explicit folder shortcut opens playback. The ordinary Resume
+    // and deletion-recovery entry preserve IINA's current native playback.
+    if(data?.play!==false && reviewQueue?.active && reviewQueue.root===root &&
+       Review.current(reviewQueue)?.status==="PENDING" &&
+       !videoDeleteQueue?.pendingIndices(root).has(reviewQueue.cursor))
+      reviewReopen();
+    return reviewQueue?.active===true && reviewQueue.root===root;
+  });
+  sidebar.onMessage("review-inspect-delete",async data=>{
+    // Resolve only durable jobs and do not accept paths from the sidebar.
+    // This reads the mount table only: no stat of an unrelated path, no
+    // writes to the queue, and never a delete or retry.
+    const job=videoDeleteQueue?.snapshot().jobs.find(row=>
+      row.status==="UNKNOWN" && row.id===data?.id);
+    let status="NOT_FOUND";
+    if(job){
+      try{
+        const proof=await testMountProbe(job.root);
+        status=!proof.allowed?"MOUNT_UNAVAILABLE":
+          proof.binding!==job.binding?"MOUNT_CHANGED":"MOUNT_VERIFIED";
+      }catch(_){status="MOUNT_UNAVAILABLE";}
+    }
+    const result={id:job?.id||null,status};
+    sidebar.postMessage("review-inspect-delete-result",result);
+    return result;
+  });
   sidebar.onMessage("review-end-and-exit",()=>{
     if(!reviewQueue?.entries?.length ||
        (!reviewQueue.active && reviewPhase("",reviewQueue)!=="COMPLETE"))return false;
