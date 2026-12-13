@@ -7,9 +7,9 @@
       <button class="add-btn" @click="showAddDialog = true">
         <span class="icon">+</span>
       </button>
-      <button v-if="activeTab && !reviewMode && !directoryMode" class="review-switch" :disabled="reviewState.resumeAvailable || reviewPending" @click="startReview">Review</button>
+      <button v-if="activeTab && !reviewMode && !directoryMode" class="review-switch" :disabled="!!selectedSavedReview || reviewPending || reviewSwitchBusy" @click="startReview">Review</button>
       <button v-if="activeTab && !reviewMode" class="review-switch" @click="toggleDirectoryMode">{{ directoryMode ? "Video mode" : "Directory mode" }}</button>
-      <button v-if="reviewMode" class="review-switch" :disabled="reviewState.deleteQueuePending>0" @click="exitReview">Folders</button>
+      <button v-if="reviewMode" class="review-switch" :disabled="reviewSwitchBusy" @click="exitReview">Folders</button>
       <button class="review-switch" @click="showDebugLog=!showDebugLog">{{ showDebugLog ? 'Back' : 'Logs' }}</button>
       <div class="tabs-wrapper" ref="tabsWrapper">
         <div
@@ -27,20 +27,30 @@
 
     <!-- Content: File List -->
     <div class="content">
-      <div v-if="!reviewMode && !showDebugLog && reviewState.resumeAvailable" class="resume-banner">
+      <div v-if="!reviewMode && !showDebugLog && savedReviewFolders.length" class="resume-banner">
+        <strong>已保存的目录 Review</strong>
+        <div class="debug-actions" v-for="folder in savedReviewFolders" :key="folder.root">
+          <button class="review-switch" :title="folder.root" :disabled="reviewPending"
+            @click="resumeReview(folder.root)">{{ folder.root.split('/').pop() }} · KEEP {{ folder.kept }}/{{ folder.total }}</button>
+        </div>
+      </div>
+      <div v-if="!showDebugLog && reviewState.deleteRecoveryPending && !reviewState.active" class="resume-warning" role="status">
+        有未核实的删除记录。仍可返回 Folders 并 Review 其他目录；删除保持暂停，不会重试。
+      </div>
+      <div v-if="!reviewMode && !showDebugLog && displayedSavedReview" class="resume-banner">
         <template v-if="reviewState.autoResumeSuspended && !showSavedReviewDetails">
           <strong>Review 已结束 · 进度已保存</strong>
           <div class="debug-actions">
-            <button class="review-switch" :disabled="!canResumeSelected" @click="resumeReview">手动恢复 Review</button>
+            <button class="review-switch" :disabled="!canResumeSelected" @click="resumeReview()">手动恢复 Review</button>
             <button class="review-switch" @click="showSavedReviewDetails=true">管理已保存的 Review</button>
           </div>
         </template>
         <template v-else>
         <strong>Saved Review available</strong>
-        <p>{{ reviewState.resumeKept }} kept / {{ reviewState.resumeTotal }} videos.
+        <p>{{ displayedSavedReview.kept }} kept / {{ displayedSavedReview.total }} videos.
           This restores only Review KEEP/queue progress. Open your video through
           IINA History to keep its native playback position and settings.
-          {{ reviewState.resumeKind==='smb' ?
+          {{ displayedSavedReview.kind==='smb' ?
           'The original SMB share must be mounted. Resume verifies the saved source and media list automatically.' :
           'Resume verifies the saved original local folder.' }}</p>
         <p>Saved folder: <strong>{{ resumeSourceLabel }}</strong></p>
@@ -49,7 +59,7 @@
         </p>
         <p v-if="reviewError" class="resume-warning">{{ reviewError }}</p>
         <div class="debug-actions">
-          <button class="review-switch" :disabled="!canResumeSelected" @click="resumeReview">Resume Review Queue</button>
+          <button class="review-switch" :disabled="!canResumeSelected" @click="resumeReview()">Resume Review Queue</button>
           <button class="review-switch" @click="discardReview">Discard checkpoint…</button>
         </div>
         <div v-if="discardConfirming" class="resume-warning">
@@ -333,19 +343,38 @@ export default {
     isDuplicateName() {
       return this.tabs.some((t) => t.name === this.newFolderName.trim());
     },
+    savedReviewFolders(){
+      return Array.isArray(this.reviewState.resumeFolders)?this.reviewState.resumeFolders:[];
+    },
+    selectedSavedReview(){
+      if(Array.isArray(this.reviewState.resumeFolders))
+        return this.savedReviewFolders.find(folder=>folder.root===this.activeTab?.currentPath);
+      return this.displayedSavedReview;
+    },
+    displayedSavedReview(){
+      if(Array.isArray(this.reviewState.resumeFolders))return this.selectedSavedReview;
+      return this.reviewState.resumeAvailable?{
+        root:this.reviewState.resumeSource,kind:this.reviewState.resumeKind,
+        kept:this.reviewState.resumeKept,total:this.reviewState.resumeTotal
+      }:null;
+    },
+    reviewSwitchBusy(){
+      return this.reviewState.reviewSwitchBlocked??
+        (this.reviewState.deleteQueuePending>0);
+    },
     resumeSourceLabel(){
-      const source=this.reviewState.resumeSource;
+      const source=this.displayedSavedReview?.root;
       return this.isSupportedResumeSource(source) ?
         (source.startsWith("/Volumes/")?"SMB · ":"")+source.split("/").pop():
         "Unknown source";
     },
     savedSourceTab(){
-      const source=this.reviewState.resumeSource;
+      const source=this.displayedSavedReview?.root;
       if(!this.isSupportedResumeSource(source))return undefined;
       return this.tabs.find(tab=>tab.currentPath===source);
     },
     canResumeSelected(){
-      const source=this.reviewState.resumeSource;
+      const source=this.displayedSavedReview?.root;
       return this.reviewState.resumeAvailable===true &&
         this.isSupportedResumeSource(source);
     },
@@ -669,8 +698,8 @@ export default {
       }
     },
     startReview(){
-      if(!this.activeTab)return;
-      if(this.reviewState.resumeAvailable){
+      if(!this.activeTab||this.reviewSwitchBusy)return;
+      if(this.selectedSavedReview){
         this.reviewError="An unfinished Review exists. Resume it, or explicitly discard its saved progress before starting over.";
         this.logDebug("ui.review.start_blocked",{reason:"unfinished_checkpoint"},"warn");
         return;
@@ -689,7 +718,7 @@ export default {
       this.reviewPending=true;
       try {
         window.iina.postMessage("review-start",{
-          path:this.activeTab.currentPath,recursive:this.reviewRecursive===true
+          path:this.activeTab.currentPath,recursive:this.reviewRecursive===true,multiFolder:true
         });
       }catch(error){
         this.logDebug("ui.review.send_failed",{},"error");
@@ -705,8 +734,9 @@ export default {
         }
       },this.reviewRecursive?120000:5000);
     },
-    resumeReview(){
-      if(!this.canResumeSelected){
+    resumeReview(root=this.displayedSavedReview?.root){
+      if(!this.isSupportedResumeSource(root)||(!this.canResumeSelected &&
+        !this.savedReviewFolders.some(folder=>folder.root===root))){
         this.reviewError="Saved Review source is unavailable.";
         this.logDebug("ui.review.resume_wrong_source",{},"warn");
         return;
@@ -716,7 +746,7 @@ export default {
       this.reviewError="Verifying saved Review against the original source…";
       this.reviewPending=true;
       try{
-        window.iina.postMessage("review-resume",{path:this.reviewState.resumeSource});
+        window.iina.postMessage("review-resume",{path:root});
       }catch(_){
         this.reviewPending=false;
         this.reviewError="Could not send Resume request.";
@@ -737,7 +767,7 @@ export default {
         return;
       }
       try{
-        window.iina.postMessage("review-discard",{});
+        window.iina.postMessage("review-discard",this.displayedSavedReview?.root?{path:this.displayedSavedReview.root}:{});
         this.logDebug("ui.review.discard_request",{source:"confirmed"});
         this.discardConfirming=false;
       }catch(_){
@@ -844,7 +874,7 @@ export default {
       window.iina.postMessage("review-end-and-exit",{});
     },
     exitReview(alreadyExited=false){
-      if(alreadyExited!==true && this.reviewState.deleteQueuePending>0)return false;
+      if(alreadyExited!==true && this.reviewSwitchBusy)return false;
       if(alreadyExited!==true && Number.isSafeInteger(this.reviewState.sessionEpoch))
         this.reviewExitEpoch=Math.max(this.reviewExitEpoch,this.reviewState.sessionEpoch);
       this.logDebug("ui.review.exit");
@@ -860,7 +890,7 @@ export default {
       if(alreadyExited!==true)window.iina?.postMessage("review-exit",{});
     },
     addTab() {
-      if(this.reviewState.deleteQueuePending>0)return;
+      if(this.reviewSwitchBusy)return;
       const name = this.newFolderName.trim();
       if (!name || this.tabs.some(t => t.name === name)) return;
       // Adding a bookmark changes the selected source; the previous source's
@@ -911,7 +941,7 @@ export default {
       if(index>=0)this.removeTab(index);
     },
     tabClick(tab) {
-      if(this.reviewState.deleteQueuePending>0)return;
+      if(this.reviewSwitchBusy)return;
       // A folder tab selection is a source switch. Never keep a previous
       // source's review state/error visible under the newly selected tab.
       if(this.reviewMode && this.activeTabId!==tab.id){
@@ -931,7 +961,7 @@ export default {
       window.iina?.postMessage("choose-folder");
     },
     removeTab(index) {
-      if(this.reviewState.deleteQueuePending>0)return;
+      if(this.reviewSwitchBusy)return;
       this.clearPendingTabClick();
       const removedTab = this.tabs[index];
       if(!removedTab)return;
@@ -1256,6 +1286,10 @@ export default {
           kInputEvents:Number.isInteger(data.kInputEvents)?data.kInputEvents:0,
           lastKResult:typeof data.lastKResult==="string"?data.lastKResult:"None",
           resumeAvailable:data.resumeAvailable===true,
+          reviewSwitchBlocked:typeof data.reviewSwitchBlocked==="boolean"?data.reviewSwitchBlocked:undefined,
+          resumeFolders:Array.isArray(data.resumeFolders)?data.resumeFolders.filter(folder=>
+            this.isSupportedResumeSource(folder?.root)&&Number.isInteger(folder.total)&&
+            Number.isInteger(folder.kept)):undefined,
           autoResumeSuspended:data.autoResumeSuspended===true,
           resumeTotal:Number.isInteger(data.resumeTotal)?data.resumeTotal:0,
           resumeKept:Number.isInteger(data.resumeKept)?data.resumeKept:0,

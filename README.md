@@ -2,7 +2,9 @@
 
 **把 IINA 变成视频审核工作台。** 支持本地目录和 Finder 挂载的 SMB 目录浏览、逐条 KEEP、审核进度恢复、经确认永久删除，以及视频加载后自动预生成 Timeline 缩略图。
 
-[English](README.en.md) · **v0.2.92 Beta 预发布** · [GPL-3.0](LICENSE) · [Releases](https://github.com/jieyujing/iina-nas-video-review/releases)
+[English](README.en.md) · **v0.2.93 Beta 预发布** · [GPL-3.0](LICENSE) · [Releases](https://github.com/jieyujing/iina-nas-video-review/releases)
+
+多个目录可各自保存 Review 进度，通过侧栏的「已保存的目录 Review」切换；任何时刻只播放一个 Review。旧删除记录为 UNKNOWN 时保留记录仅允许非删除操作，不会重试。正在执行或暂停等待处理的删除仍会阻止新建 Review。
 
 > [!WARNING]
 > **D 键会永久删除当前 Review 视频。** 插件通过 `/bin/rm` 删除本地或 SMB 路径，不经过废纸篓。虽然删除前校验来源、目录和文件身份，默认逐条确认（可显式开启跳过确认），但该操作**不是原子身份条件删除**，存在 TOCTOU 风险。先使用可丢弃文件测试；SMB 请确保有快照或备份。

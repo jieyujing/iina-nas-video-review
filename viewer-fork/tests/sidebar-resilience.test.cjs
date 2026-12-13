@@ -32,7 +32,7 @@ function mount({savedTabs="[]",savedDebug=null,bridge=true}={}){
  Object.defineProperty(state,"activeTab",{
    get(){return state.tabs.find(t=>t.id===state.activeTabId);}
  });
- for(const key of ["savedSourceTab","canResumeSelected","resumeSourceLabel"]){
+ for(const key of Object.keys(definition.computed||{}).filter(key=>key!=="activeTab")){
    if(definition.computed?.[key]){
      Object.defineProperty(state,key,{get(){return definition.computed[key].call(state);}});
    }
@@ -1055,7 +1055,7 @@ test("pending Review disables Start and requires a two-step confirmed discard",(
  const vue=fs.readFileSync(path.join(__dirname,"../ui/sidebar/app.vue"),"utf8");
  const startButton=vue.match(/<button[^>]*@click="startReview"[^>]*>Review<\/button>/);
  assert.ok(startButton);
- assert.match(startButton[0],/resumeAvailable/,"pending checkpoint must disable header Start");
+ assert.match(startButton[0],/selectedSavedReview/,"only the selected folder checkpoint must disable header Start");
  const h=mount();
  h.definition.mounted.call(h.state);
  const fixture="/private/tmp/iina-nas-review-fixture-mbkl7evt";
@@ -1273,4 +1273,26 @@ test("Review queue attachment guides IINA History without claiming playback rest
   cursor:0,active:true,error:"",playbackMatched:true,playbackStatus:"exact"
  });
  assert.match(h.state.reviewNotice,/IINA manages playback/i);
+});
+
+test("sidebar offers folder switching and separate resume while an UNKNOWN journal remains blocked",()=>{
+ const a="/Volumes/NAS/A", b="/Volumes/NAS/B";
+ const h=mount({savedTabs:JSON.stringify([{id:1,name:"B",path:b,currentPath:b}])});
+ h.definition.mounted.call(h.state);
+ h.state.activeTabId=1;
+ h.handlers["review-state"]({active:false,resumeAvailable:true,resumeSource:a,
+   resumeFolders:[{root:a,kind:"smb",kept:1,total:2}],
+   deleteRecoveryPending:true,deleteQueuePending:1,reviewSwitchBlocked:false});
+ assert.equal(h.state.selectedSavedReview,undefined);
+ h.state.startReview();
+ assert.equal(h.sent.at(-1).name,"review-start");
+ assert.equal(h.sent.at(-1).data.path,b);
+ assert.equal(h.sent.at(-1).data.multiFolder,true);
+ assert.notEqual(h.state.exitReview(),false);
+ h.handlers["review-state"]({active:false,resumeAvailable:true,resumeSource:a,
+   resumeFolders:[{root:a,kind:"smb",kept:1,total:2}],
+   deleteRecoveryPending:true,reviewSwitchBlocked:false});
+ h.state.resumeReview(a);
+ assert.equal(h.sent.at(-1).name,"review-resume");
+ assert.equal(h.sent.at(-1).data.path,a);
 });

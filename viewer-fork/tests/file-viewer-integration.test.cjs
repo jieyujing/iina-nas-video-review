@@ -3773,3 +3773,59 @@ test("actual Resume migrates pre-upgrade v1 checkpoint without restoring its med
  assert.equal("playback" in updated,false);
  assert.deepEqual(updated.entries.map(x=>x.status),["KEEP","PENDING"]);
 });
+
+test("can start and retain independent folder reviews while old UNKNOWN stays blocked",async()=>{
+ const store=new Map();
+ const other="/private/tmp/iina-nas-review-fixture-other";
+ const h=bootstrap({store,listOverride:()=>["a.mp4","b.mp4"].map(filename=>({filename,path:"/"+filename,isDir:false}))});
+ await h.callbacks["review-start"]({path:root});
+ h.callbacks["review-keep"]({});
+ assert.equal(reviewState(h).keptCount,1);
+ h.callbacks["review-exit"]({});
+ const job={id:"orphan",status:"UNKNOWN",root:nasRoot,path:nasRoot+"/old.mp4",
+   index:0,name:"old.mp4",binding:"old-binding",queueKey:"old"};
+ store.set("nasSMBVideoDeleteQueueV1",JSON.stringify({version:1,jobs:[job]}));
+ const savedJournal=store.get("nasSMBVideoDeleteQueueV1");
+ const restarted=bootstrap({store,listOverride:()=>["a.mp4","b.mp4"].map(filename=>({filename,path:"/"+filename,isDir:false}))});
+ await restarted.callbacks["review-start"]({path:other,multiFolder:true});
+ assert.equal(reviewState(restarted).active,true);
+ assert.equal(reviewState(restarted).root,other);
+ assert.equal(reviewState(restarted).deleteQueueBlocked,true);
+ assert.equal((await restarted.callbacks["review-delete"]({})).status,"REFUSED");
+ assert.equal(store.get("nasSMBVideoDeleteQueueV1"),savedJournal);
+ restarted.callbacks["review-exit"]({});
+ await restarted.callbacks["review-resume"]({path:root});
+ assert.equal(reviewState(restarted).root,root);
+ assert.equal(reviewState(restarted).keptCount,1);
+ assert.equal(store.get("nasSMBVideoDeleteQueueV1"),savedJournal);
+ const again=bootstrap({store,listOverride:()=>["a.mp4","b.mp4"].map(filename=>({filename,path:"/"+filename,isDir:false}))});
+ await again.callbacks["review-ready"]();
+ const folders=Array.from(reviewState(again).resumeFolders,x=>[x.root,x.kept]).sort();
+ assert.deepEqual(folders,[[root,1],[other,0]].sort());
+ await again.callbacks["review-resume"]({path:other});
+ assert.equal(reviewState(again).root,other);
+ assert.equal(reviewState(again).keptCount,0);
+ assert.deepEqual(again.deletedPaths,[]);
+});
+
+test("two verified SMB folders retain their own KEEP decisions across restarts",async()=>{
+ const store=new Map(), first=nasRoot, second="/Volumes/Movies/Second";
+ const rows=["a.mp4","b.mp4"].map(filename=>({filename,path:"/"+filename,isDir:false}));
+ const setup=()=>bootstrap({store,mountOutput:nasMount,experimentalDeleteMock:true,listOverride:()=>rows});
+ const h=setup();
+ await h.callbacks["review-start"]({path:first});
+ await h.callbacks["review-keep"]({});
+ assert.equal(reviewState(h).keptCount,1);
+ h.callbacks["review-exit"]({});
+ await h.callbacks["review-start"]({path:second,multiFolder:true});
+ assert.equal(reviewState(h).root,second);
+ assert.equal(reviewState(h).keptCount,0);
+ h.callbacks["review-exit"]({});
+ const n=setup();
+ await n.callbacks["review-ready"]();
+ assert.equal(reviewState(n).resumeFolders.length,2);
+ await n.callbacks["review-resume"]({path:first});
+ assert.equal(reviewState(n).root,first);
+ assert.equal(reviewState(n).keptCount,1);
+ assert.deepEqual(n.deletedPaths,[]);
+});

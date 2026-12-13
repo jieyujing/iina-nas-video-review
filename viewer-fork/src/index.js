@@ -72,6 +72,7 @@ let reviewTerminal=null;
 let reviewSeekIntent=null;
 let reviewFileLoadedBaseline=null;
 const CHECKPOINT_KEY="nasReviewCheckpointV1";
+const FOLDER_CHECKPOINTS_KEY="nasReviewFolderCheckpointsV1";
 const SMB_CHECKPOINT_KEY="nasSMBReviewCheckpointV1";
 const NAS_BACKUP_WRITER_KEY="nasReviewDirectoryBackupWriterV1";
 const NAS_BACKUP_PAUSED_ROOTS_KEY="nasReviewDirectoryBackupPausedRootsV1";
@@ -208,9 +209,56 @@ function readCheckpoint(){
     debugLog.log("review.checkpoint.read_failed",{errorName:error?.name||"Error"},"error");
   }
 }
-function hasPendingCheckpoint(){
-  return Session.hasPending(checkpointRecord)||
-    SMBCheckpoint.hasPending(smbCheckpointRecord);
+function readFolderCheckpoints(){
+  const raw=preferences?.get(FOLDER_CHECKPOINTS_KEY);
+  if(!raw)return [];
+  const parsed=JSON.parse(raw);
+  if(!Array.isArray(parsed)||parsed.length>100||parsed.some(row=>
+    !row||typeof row.root!=="string"||typeof row.smb!=="boolean"||
+    typeof row.raw!=="string")||new Set(parsed.map(row=>row.root)).size!==parsed.length)
+    throw Error("FOLDER_CHECKPOINT_STORAGE_INVALID");
+  return parsed;
+}
+function writeFolderCheckpoints(rows){
+  if(rows.length>100)throw Error("FOLDER_CHECKPOINT_LIMIT");
+  const encoded=JSON.stringify(rows);
+  preferences.set(FOLDER_CHECKPOINTS_KEY,encoded);
+  preferences.sync();
+  if(preferences.get(FOLDER_CHECKPOINTS_KEY)!==encoded)throw Error("FOLDER_CHECKPOINT_WRITE_FAILED");
+}
+let archivedReviewRaw,archivedReviewFolders;
+function savedReviewFolders(){
+  const result=new Map();
+  try{
+    const raw=preferences?.get(FOLDER_CHECKPOINTS_KEY)||"";
+    if(!archivedReviewFolders || raw!==archivedReviewRaw){
+      archivedReviewFolders=readFolderCheckpoints().flatMap(row=>{
+        const codec=row.smb?SMBCheckpoint:Session;
+        const record=codec.parse(row.raw);
+        return codec.hasPending(record)&&record.root===row.root?[{...row,record}]:[];
+      });
+      archivedReviewRaw=raw;
+    }
+    for(const row of archivedReviewFolders)result.set(row.root,row);
+  }catch(_){/* active legacy checkpoints remain readable; switching fails closed on write */}
+  for(const [record,smb] of [[checkpointRecord,false],[smbCheckpointRecord,true]]){
+    if(!record?.root)continue;
+    const codec=smb?SMBCheckpoint:Session;
+    if(codec.hasPending(record))result.set(record.root,{root:record.root,smb,record,
+      raw:preferences?.get(smb?SMB_CHECKPOINT_KEY:CHECKPOINT_KEY)});
+    else result.delete(record.root);
+  }
+  return result;
+}
+function hasPendingCheckpoint(root=null){
+  const folders=savedReviewFolders();
+  return root===null?folders.size>0:folders.has(root);
+}
+function reviewSwitchBlocked(){
+  const snapshot=videoDeleteQueue?.snapshot();
+  return !!activeDeleteRequest || snapshot?.processing===true ||
+    snapshot?.healthy===false || !!snapshot?.jobs.some(job=>
+      ["RUNNING","QUEUED","PAUSED"].includes(job.status));
 }
 function readSMBCheckpoint(){
   try{
@@ -437,21 +485,30 @@ function persistQueue(queue){
   let previous=null;
   let staged=false;
   try{
-    const encoded=smb?
-      SMBCheckpoint.encode(queue,smbCheckpointRevision+1):
-      Session.encode(queue,checkpointRevision+1);
+    const old=smb?smbCheckpointRecord:checkpointRecord;
+    const codec=smb?SMBCheckpoint:Session;
+    const selected=savedReviewFolders().get(queue.root);
+    const revision=Math.max(smb?smbCheckpointRevision:checkpointRevision,selected?.record.revision||0)+1;
+    const encoded=codec.encode(queue,revision);
     if(!preferences||typeof preferences.set!=="function" ||
        typeof preferences.sync!=="function")throw new Error("StorageUnavailable");
     previous=preferences.get(key)||"";
+    if(old?.root && old.root!==queue.root){
+      // Write the outgoing checkpoint before replacing the compatibility mirror.
+      // Keep the destination's archived copy as a fallback until the mirror wins.
+      const rows=readFolderCheckpoints().filter(row=>row.root!==old.root);
+      if(codec.hasPending(old))rows.push({root:old.root,smb,raw:previous});
+      writeFolderCheckpoints(rows);
+    }
     preferences.set(key,encoded);
     staged=true;
     preferences.sync();
     if(smb){
       smbCheckpointRecord=SMBCheckpoint.parse(encoded);
-      smbCheckpointRevision++;
+      smbCheckpointRevision=revision;
     }else{
       checkpointRecord=Session.parse(encoded);
-      checkpointRevision++;
+      checkpointRevision=revision;
     }
     debugLog.log("review.checkpoint.saved",{
       cursor:queue.cursor,kept:queue.entries.filter(x=>x.status==="KEEP").length
@@ -543,6 +600,7 @@ function reportReview(error = "") {
     deleteQueueNeedsReview>0?"COMPLETE_WITH_WARNINGS":"COMPLETE";
   const deleteQueueCanClose=["COMPLETE","COMPLETE_WITH_WARNINGS"]
     .includes(deleteQueueStatus);
+  const folders=savedReviewFolders();
   const loadedForDelete=playingReviewDeleteTarget();
   // Display an accurate current inventory without removing snapshot entries.
   // Keep totalCount as the stable index space for paging and checkpoints.
@@ -585,7 +643,12 @@ function reportReview(error = "") {
     kRegistration:reviewKRegistration,
     kInputEvents:reviewKInputEvents,
     lastKResult:reviewLastKResult,
-    resumeAvailable:hasPendingCheckpoint(),
+    resumeAvailable:folders.size>0,
+    reviewSwitchBlocked:reviewSwitchBlocked(),
+    resumeFolders:[...folders.values()].map(({root,smb,record})=>({
+      root,kind:smb?"smb":"local",total:record.entries.length,
+      kept:record.entries.filter(entry=>entry.status==="KEEP").length
+    })),
     autoResumeSuspended:reviewAutoResumeSuspended,
     nasBackupEnabled:nasBackupEnabled(),
     nasBackupStatus,
@@ -1322,15 +1385,18 @@ async function reconcileDirectoryDelete(){
 }
 function reviewStart(data){
   debugLog.log("review.start.request");
-  if(activeDeleteRequest || videoDeleteQueue?.pendingCount()>0){
-    reportReview("Deletion in progress. Cannot replace this Review queue.");
+  if(reviewSwitchBlocked()){
+    reportReview("A deletion is running or paused. Settle it before switching Review folders.");
     return;
   }
   // Never replace a live or persisted unfinished Review on a new Start.
   // This check must precede all source parsing, listing, preference writes,
   // player changes and in-memory queue mutations. An intentional restart
   // requires Exit (if active) and explicit checkpoint discard first.
-  if(reviewQueue?.active || hasPendingCheckpoint() || nasProbePending){
+  const selectedRoot=Nas.normalize(data?.path)||Review.normalizeRoot(data?.path);
+  const pendingForStart=()=>data?.multiFolder===true?
+    hasPendingCheckpoint(selectedRoot):hasPendingCheckpoint();
+  if(reviewQueue?.active || pendingForStart() || nasProbePending || reviewResumePending){
     debugLog.log("review.start.rejected",{
       reason:nasProbePending?"mount_verification_pending":
         reviewQueue?.active?"session_active":"unfinished_checkpoint"
@@ -1360,7 +1426,7 @@ function reviewStart(data){
         reportReview("NAS Review requires an existing Finder-mounted SMB share under /Volumes. Mount the share and select its folder; no filesystem access occurred.");
         return;
       }
-      if(reviewQueue?.active || hasPendingCheckpoint()){
+      if(reviewSwitchBlocked() || reviewQueue?.active || pendingForStart()){
         nasProbePending=false;return;
       }
       const rootIdentity=await verifiedSMBRootIdentity(nasRoot,proof);
@@ -2306,8 +2372,10 @@ function reviewResume(data){
   thumbnails.close();
   reviewQueue=null;
   reviewAwaitingLoad=false;
-  if(SMBCheckpoint.hasPending(smbCheckpointRecord)){
-    const record=smbCheckpointRecord;
+  const selected=typeof data?.path==="string"?
+    savedReviewFolders().get(Nas.normalize(data.path)||Review.normalizeRoot(data.path)):null;
+  if(selected?.smb || (!selected&&SMBCheckpoint.hasPending(smbCheckpointRecord))){
+    const record=selected?.record||smbCheckpointRecord;
     const requested=Nas.normalize(data?.path);
     if(!requested||requested!==record.root){
       reviewResumePending=false;
@@ -2341,7 +2409,7 @@ function reviewResume(data){
           // stale missing-file status. Never overwrite an older backup.
           try{
             if(!preferences?.get(SMB_RECOVERY_BACKUP_KEY)){
-              const original=preferences?.get(SMB_CHECKPOINT_KEY);
+              const original=selected?.raw||preferences?.get(SMB_CHECKPOINT_KEY);
               if(typeof original!=="string"||!original)
                 throw Error("SMB_BACKUP_SOURCE_UNAVAILABLE");
               preferences.set(SMB_RECOVERY_BACKUP_KEY,original);
@@ -2421,14 +2489,15 @@ function reviewResume(data){
       }
     })();
   }
-  if(!Session.hasPending(checkpointRecord)){
+  const localRecord=selected?.record||checkpointRecord;
+  if(!Session.hasPending(localRecord)){
     reviewResumePending=false;
     reportReview("No valid unfinished Review checkpoint is available.");
     return;
   }
   const requested=typeof data?.path==="string"?data.path:"";
   const normalized=Review.normalizeRoot(requested);
-  if(!normalized || normalized!==checkpointRecord.root){
+  if(!normalized || normalized!==localRecord.root){
     reviewResumePending=false;
     debugLog.log("review.resume.rejected",{reason:"source_mismatch"},"warn");
     reportReview("Resume blocked: select the original local folder.");
@@ -2436,9 +2505,9 @@ function reviewResume(data){
   }
   try{
     const scanned=Scan.scan(normalized,dir=>file.list(dir),{
-      recursive:checkpointRecord.recursive===true
+      recursive:localRecord.recursive===true
     });
-    const next=Session.reconcile(checkpointRecord,normalized,scanned);
+    const next=Session.reconcile(localRecord,normalized,scanned);
     if(!persistQueue(next)){
       reportReview("Resume blocked: cannot save the recovered queue.");
       return;
@@ -2466,7 +2535,7 @@ function reviewResume(data){
     reviewResumePending=false;
   }
 }
-function reviewDiscard(){
+function reviewDiscard(data){
   // A refused Discard must be observable. The old path returned silently for
   // any pending delete, including durable UNKNOWN from a previous session.
   const reply=(status,reason,counts={})=>{
@@ -2496,7 +2565,20 @@ function reviewDiscard(){
   try{
     if(!preferences || typeof preferences.set!=="function" ||
        typeof preferences.sync!=="function")throw new Error("StorageUnavailable");
-    const smb=SMBCheckpoint.hasPending(smbCheckpointRecord);
+    const root=typeof data?.path==="string"?data.path:null;
+    const selected=root?savedReviewFolders().get(root):
+      [...savedReviewFolders().values()].find(row=>row.smb)||
+      [...savedReviewFolders().values()][0];
+    if(!selected)return reply("REFUSED","CHECKPOINT_NOT_FOUND");
+    const smb=selected.smb;
+    const rows=readFolderCheckpoints();
+    if(rows.some(row=>row.root===selected.root))
+      writeFolderCheckpoints(rows.filter(row=>row.root!==selected.root));
+    const mirror=smb?smbCheckpointRecord:checkpointRecord;
+    if(mirror?.root!==selected.root){
+      reportReview();
+      return reply("DISCARDED","CHECKPOINT_DISCARDED");
+    }
     preferences.set(smb?SMB_CHECKPOINT_KEY:CHECKPOINT_KEY,"");
     preferences.sync();
     if(smb){
@@ -2845,7 +2927,7 @@ event.on("iina.window-loaded", () => {
     const unsafe=allowUnresolved?
       snapshot?.processing===true || snapshot?.jobs?.some(job=>
         job.status==="RUNNING" || job.status==="QUEUED"):
-      videoDeleteQueue?.pendingCount()>0;
+      reviewSwitchBlocked();
     if(activeDeleteRequest || unsafe){
       debugLog.log("review.exit.blocked",{reason:"delete_in_flight"},"warn");
       reportReview("Deletion is in progress. Wait for its result before exiting Review.");
