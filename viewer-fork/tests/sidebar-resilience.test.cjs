@@ -901,6 +901,43 @@ test("adding a local fixture bookmark while Review is visible must leave old NAS
  assert.equal(h.state.activeTab.path,"/private/tmp/iina-nas-review-fixture-mbkl7evt");
  assert.ok(h.sent.some(x=>x.name==="review-exit"));
 });
+test("Add Folder saves a bookmark without switching while pending deletions block Review",()=>{
+ const h=mount();
+ const old="/Volumes/NAS/A", next="/Volumes/NAS/B";
+ h.state.tabs=[{id:1,name:"A",path:old,currentPath:old,files:[]}];
+ h.state.activeTabId=1;
+ h.state.showAddDialog=true;
+ h.state.reviewState.reviewSwitchBlocked=true;
+ h.state.reviewState.deleteQueuePaused=2;
+ h.state.newFolderName="B";
+ h.state.newFolderPath=next;
+ h.state.addTab();
+ assert.equal(h.state.tabs.length,2,"Confirm must not silently discard the new bookmark");
+ assert.equal(h.state.tabs[1].path,next);
+ assert.equal(h.state.activeTabId,1,"blocked switch must preserve the original source");
+ assert.equal(h.state.showAddDialog,false);
+ assert.match(h.state.folderActionNotice,/删除|任务|Review/);
+ assert.equal(h.sent.some(m=>m.name==="get-files"&&m.data.path===next),false,
+   "must not change the active scanned source during a pending deletion");
+});
+test("blocked Review actions explain the safety guard and do not send a request",()=>{
+ const h=mount();
+ const root="/Volumes/NAS/A";
+ h.state.tabs=[{id:1,name:"A",path:root,currentPath:root,files:[]}];
+ h.state.activeTabId=1;
+ h.state.reviewState.reviewSwitchBlocked=true;
+ h.state.reviewState.deleteQueuePaused=1;
+ h.state.startReview();
+ assert.match(h.state.folderActionNotice,/删除|任务|Review/);
+ assert.equal(h.sent.some(m=>m.name==="review-start"),false);
+ h.state.folderActionNotice="";
+ h.state.openFolderReview(root,1);
+ assert.match(h.state.folderActionNotice,/删除|任务|Review/);
+ assert.equal(h.sent.some(m=>m.name==="review-open-folder"),false);
+ const vue=fs.readFileSync(path.join(__dirname,"../ui/sidebar/app.vue"),"utf8");
+ assert.match(vue,/role="status"[^>]*>\{\{ folderActionNotice \}\}/,
+   "a blocked click must show an accessible visible explanation");
+});
 test("re-entering Review after selecting the real local fixture sends its current path",()=>{
  const h=mount();
  h.definition.mounted.call(h.state);

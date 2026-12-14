@@ -1794,6 +1794,24 @@ test("confirmed cancellation of paused jobs exits without deletion or clearing c
  assert.deepEqual(h.deletedPaths,[]);
  assert.ok(h.messages.some(m=>m.name==="review-cancel-exit-complete"));
 });
+test("cancel paused deletions from the folder list without an active Review",async()=>{
+ const store=new Map([["nasSMBVideoDeleteQueueV1",JSON.stringify({
+  version:1,jobs:[{id:"unissued",status:"PAUSED",root:nasRoot,
+   path:nasRoot+"/sample.mkv",name:"sample.mkv",index:0,
+   binding:"fixture-binding",queueKey:"old"}]
+ })]]);
+ const h=bootstrap({store,confirmAll:true});
+ await h.callbacks["review-ready"]();
+ assert.equal(reviewState(h).active,false);
+ assert.equal(reviewState(h).reviewSwitchBlocked,true);
+ assert.equal(reviewState(h).deleteQueuePaused,1);
+ h.callbacks["review-cancel-unissued-and-exit"]();
+ assert.equal(JSON.parse(store.get("nasSMBVideoDeleteQueueV1")).jobs[0].status,"CANCELLED");
+ assert.equal(reviewState(h).reviewSwitchBlocked,false);
+ assert.equal(reviewState(h).active,false);
+ assert.deepEqual(h.deletedPaths,[]);
+ assert.ok(h.messages.some(m=>m.name==="review-cancel-exit-complete"));
+});
 test("cancellation preserves UNKNOWN and refuses to exit",async()=>{
  const store=new Map();
  const rows=["sample.mkv","second.mkv"].map(filename=>({filename,path:"/"+filename,isDir:false}));

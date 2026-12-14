@@ -2,9 +2,9 @@
 
 **Turn IINA into a lightweight video review workstation.** Browse ordinary local folders or mounted SMB folders, keep or delete videos, resume review progress, and pre-generate Timeline thumbnails as soon as playback loads.
 
-[简体中文](README.md) · **v0.2.95 Beta pre-release** · [GPL-3.0](LICENSE) · [Releases](https://github.com/jieyujing/iina-nas-video-review/releases)
+[简体中文](README.md) · **v0.2.96 Beta pre-release** · [GPL-3.0](LICENSE) · [Releases](https://github.com/jieyujing/iina-nas-video-review/releases)
 
-Multiple folders retain separate Review checkpoints; select one in the sidebar. Only one Review plays at a time. UNKNOWN deletion records remain intact and block new deletes without blocking non-destructive Review. Running or paused deletions still block starting a new Review.
+Multiple folders retain separate Review checkpoints; select one in the sidebar. Only one Review plays at a time. UNKNOWN deletion records remain intact and block new deletes without blocking non-destructive Review. Running or paused deletions still block starting a new Review. The sidebar explains why and offers a confirmed cancellation path for unissued deletion jobs; Add Folder still saves a bookmark without switching the active source.
 
 > [!WARNING]
 > **D permanently removes the current Review video.** The plugin runs `/bin/rm` against a local or SMB pathname, bypassing Trash. Although it verifies the source, folder and file before requesting native confirmation by default (which can be explicitly disabled), it is **not an atomic identity-conditional delete** and is subject to TOCTOU races. Test with disposable media; keep NAS snapshots/backups for SMB sources.

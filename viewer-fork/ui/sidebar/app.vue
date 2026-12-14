@@ -8,9 +8,9 @@
         <span class="icon">+</span>
       </button>
       <button v-if="activeTab && !reviewMode && !directoryMode && !selectedSavedReview" class="review-switch"
-        :disabled="!!selectedSavedReview || reviewPending || reviewSwitchBusy" @click="startReview">Review</button>
+        :disabled="reviewPending" @click="startReview">Review</button>
       <button v-if="activeTab && !reviewMode && !directoryMode && selectedSavedReview" class="review-switch"
-        :disabled="reviewPending || reviewSwitchBusy" @click="openFolderReview(activeTab.currentPath)">
+        :disabled="reviewPending" @click="openFolderReview(activeTab.currentPath)">
         {{ folderReviewLabel(activeTab.currentPath) }}
       </button>
       <button v-if="activeTab && !reviewMode" class="review-switch" @click="toggleDirectoryMode">{{ directoryMode ? "Video mode" : "Directory mode" }}</button>
@@ -26,7 +26,7 @@
         >
           <span class="tab-name">{{ tab.name }}</span>
           <button v-if="!directoryMode" type="button" class="review-switch tab-review-action"
-            :disabled="reviewPending || reviewSwitchBusy || (reviewState.active && reviewState.root===tab.currentPath)"
+            :disabled="reviewPending || (reviewState.active && reviewState.root===tab.currentPath)"
             :title="tab.currentPath" @click.stop="openFolderReview(tab.currentPath,tab.id)"
             @dblclick.stop>{{ folderReviewLabel(tab.currentPath) }}</button>
           <span class="close-btn" @click.stop="removeTab(index)" @dblclick.stop>×</span>
@@ -36,6 +36,13 @@
 
     <!-- Content: File List -->
     <div class="content">
+      <p v-if="!showDebugLog && folderActionNotice" class="resume-banner" role="status">{{ folderActionNotice }}</p>
+      <section v-if="!showDebugLog && !reviewMode && reviewSwitchBusy" class="resume-banner" role="status">
+        <strong>Review 暂时无法切换</strong>
+        <p>{{ reviewBlockReason }}</p>
+        <button v-if="reviewState.deleteQueuePaused > 0 || reviewState.deleteQueueWaiting > 0"
+          class="review-switch" @click="cancelUnissuedAndExit">取消未执行删除任务（保留 Review 进度）…</button>
+      </section>
       <div v-if="!reviewMode && !showDebugLog && savedReviewFolders.length" class="resume-banner">
         <strong>已保存的目录 Review</strong>
         <div class="debug-actions" v-for="folder in savedReviewFolders" :key="folder.root">
@@ -332,6 +339,7 @@ export default {
       showAddDialog: false,
       newFolderName: "",
       newFolderPath: "",
+      folderActionNotice: "",
       activeTabId: null,
       activePlayFilePath: null,
       tabs: [],
@@ -395,6 +403,17 @@ export default {
     reviewSwitchBusy(){
       return this.reviewState.reviewSwitchBlocked??
         (this.reviewState.deleteQueuePending>0);
+    },
+    reviewBlockReason(){
+      const paused=this.reviewState.deleteQueuePaused||0;
+      const queued=this.reviewState.deleteQueueWaiting||0;
+      if(this.reviewState.deleteInFlight || this.reviewState.deleteQueueRunning>0)
+        return "删除任务正在执行。为避免切换来源，请等待执行结束。";
+      if(paused+queued>0)
+        return "还有 "+(paused+queued)+" 条未执行的删除任务。取消这些任务后可切换目录，已保存的 KEEP 进度不受影响。";
+      if(this.reviewState.deleteQueueBlocked)
+        return "删除日志不可用或仍有未核对操作。请先核对原目录与日志，不能直接绕过删除保护。";
+      return "后台暂时禁止切换 Review。请检查 Logs 中的删除队列状态。";
     },
     resumeSourceLabel(){
       const source=this.displayedSavedReview?.root;
@@ -736,8 +755,14 @@ export default {
       return saved?'继续 · KEEP '+saved.kept+'/'+saved.total:'开始 Review';
     },
     openFolderReview(root,tabId=null,play=true){
-      if(!this.isSupportedResumeSource(root)||this.reviewPending||this.reviewSwitchBusy||
+      if(this.reviewSwitchBusy){
+        this.folderActionNotice=this.reviewBlockReason;
+        this.logDebug("ui.review.switch_blocked",{reason:"delete_queue"},"warn");
+        return;
+      }
+      if(!this.isSupportedResumeSource(root)||this.reviewPending||
          !window.iina?.postMessage)return;
+      this.folderActionNotice="";
       if(tabId!==null)this.activeTabId=tabId;
       this.resetReviewBrowsing();
       this.reviewMode=true;
@@ -780,7 +805,13 @@ export default {
       window.iina.postMessage("review-inspect-delete",{id});
     },
     startReview(){
-      if(!this.activeTab||this.reviewSwitchBusy)return;
+      if(!this.activeTab)return;
+      if(this.reviewSwitchBusy){
+        this.folderActionNotice=this.reviewBlockReason;
+        this.logDebug("ui.review.start_blocked",{reason:"delete_queue"},"warn");
+        return;
+      }
+      this.folderActionNotice="";
       if(this.selectedSavedReview){
         this.reviewError="An unfinished Review exists. Resume it, or explicitly discard its saved progress before starting over.";
         this.logDebug("ui.review.start_blocked",{reason:"unfinished_checkpoint"},"warn");
@@ -972,31 +1003,37 @@ export default {
       if(alreadyExited!==true)window.iina?.postMessage("review-exit",{});
     },
     addTab() {
-      if(this.reviewSwitchBusy)return;
       const name = this.newFolderName.trim();
-      if (!name || this.tabs.some(t => t.name === name)) return;
-      // Adding a bookmark changes the selected source; the previous source's
-      // review is not transferable to the new folder.
-      if(this.reviewMode){
-        this.exitReview();
+      const path = this.newFolderPath.trim();
+      if(!name||!path){
+        this.folderActionNotice="请先填写目录路径和名称。";
+        return;
       }
-
-      const newTab = {
-        id: Date.now(),
-        name: name,
-        path: this.newFolderPath,
-        currentPath: this.newFolderPath,
-        files: [], // Will be populated by plugin
+      if(this.tabs.some(t=>t.name===name)){
+        this.folderActionNotice="同名目录书签已存在，请更换名称。";
+        return;
+      }
+      const blocked=this.reviewSwitchBusy;
+      // A bookmark is safe to persist while a deletion is pending. Never
+      // switch the active source, exit Review or scan another root in that state.
+      if(!blocked && this.reviewMode)this.exitReview();
+      const newTab={
+        id:Date.now(),name,path,currentPath:path,files:[]
       };
       this.tabs.push(newTab);
-      this.activeTabId = newTab.id;
-      if(this.directoryMode)window.iina?.postMessage("directory-mode",{enabled:true,root:newTab.path});
-      this.showAddDialog = false;
-      this.newFolderName = "";
-      this.newFolderPath = "";
-
-      // Request file list for this new tab
-      window.iina?.postMessage("get-files", { path: newTab.path, currentPath: newTab.currentPath, tabId: newTab.id });
+      if(!blocked){
+        this.activeTabId=newTab.id;
+        if(this.directoryMode)window.iina?.postMessage("directory-mode",{enabled:true,root:path});
+      }
+      this.showAddDialog=false;
+      this.newFolderName="";
+      this.newFolderPath="";
+      if(!blocked){
+        window.iina?.postMessage("get-files",{path,currentPath:path,tabId:newTab.id});
+        this.folderActionNotice="";
+      }else{
+        this.folderActionNotice="目录书签已保存，但未切换活动目录。"+this.reviewBlockReason;
+      }
       this.persistTabData();
     },
     clearPendingTabClick(){
@@ -1023,7 +1060,8 @@ export default {
       if(index>=0)this.removeTab(index);
     },
     tabClick(tab) {
-      if(this.reviewSwitchBusy)return;
+      if(this.reviewSwitchBusy){this.folderActionNotice=this.reviewBlockReason;return;}
+      this.folderActionNotice="";
       // A folder tab selection is a source switch. Never keep a previous
       // source's review state/error visible under the newly selected tab.
       if(this.reviewMode && this.activeTabId!==tab.id){
@@ -1043,7 +1081,7 @@ export default {
       window.iina?.postMessage("choose-folder");
     },
     removeTab(index) {
-      if(this.reviewSwitchBusy)return;
+      if(this.reviewSwitchBusy){this.folderActionNotice=this.reviewBlockReason;return;}
       this.clearPendingTabClick();
       const removedTab = this.tabs[index];
       if(!removedTab)return;
@@ -1213,6 +1251,7 @@ export default {
       });
       window.iina.onMessage("review-cancel-exit-complete", () => {
         this.exitReview(true);
+        this.folderActionNotice="未执行的删除任务已取消，已保存的 Review 进度保留。现在可切换目录。";
       });
       window.iina.onMessage("review-end-exit-complete", () => {
         this.showSavedReviewDetails=false;
