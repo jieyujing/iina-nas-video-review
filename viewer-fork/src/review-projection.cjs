@@ -48,4 +48,18 @@ function project(queue,jobs,{playingPath=null,windowSize=0,cursor=-1,
   return {playingPosition,keptCount,deletedCount,missingCount,counts,
     hasUnknown:counts.UNKNOWN>0,legacyQueueRunning,windowStart,entries:projected};
 }
-module.exports={project,projectWindow};
+function reviewProgress(entries){
+  const list=Array.isArray(entries)?entries:[];
+  let kept=0,deleted=0,missing=0,processed=0;
+  for(const entry of list){
+    const status=entry?.status;
+    if(status==="KEEP"){kept++;processed++;}
+    else if(status==="DELETED"){deleted++;processed++;}
+    else if(status==="MISSING"){missing++;processed++;}
+  }
+  const total=list.length;
+  const percent=total>0?
+    Math.max(0,Math.min(100,Math.floor(processed/total*100))):0;
+  return {total,processed,kept,deleted,missing,percent};
+}
+module.exports={project,projectWindow,reviewProgress};

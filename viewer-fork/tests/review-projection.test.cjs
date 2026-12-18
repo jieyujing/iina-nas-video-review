@@ -1,6 +1,6 @@
 "use strict";
 const test=require("node:test"),assert=require("node:assert/strict");
-const {project}=require("../src/review-projection.cjs");
+const {project,reviewProgress}=require("../src/review-projection.cjs");
 const root="/Volumes/Media/Review";
 function legacy(queue,jobs,options){
  const {playingPath=null,windowSize=0,legacyQueueId=null}=options;
@@ -83,4 +83,14 @@ test("projection matches legacy behavior across deterministic randomized fixture
    windowSize:[0,1,16,120,260][rand()%5],legacyQueueId:"legacy"};
   assert.deepEqual(project(fixture,tasks,options),legacy(fixture,tasks,options),"fixture "+sample);
  }
+});
+
+test("saved Review progress counts KEEP, DELETED and MISSING as processed",()=>{
+ assert.deepEqual(reviewProgress([
+  {status:"KEEP"},{status:"DELETED"},{status:"MISSING"},{status:"PENDING"}
+ ]),{total:4,processed:3,kept:1,deleted:1,missing:1,percent:75});
+ assert.deepEqual(reviewProgress([]),
+  {total:0,processed:0,kept:0,deleted:0,missing:0,percent:0});
+ assert.equal(reviewProgress([{status:"KEEP"},{status:"KEEP"}]).percent,100);
+ assert.equal(reviewProgress([{status:"PENDING"},{status:"PENDING"},{status:"PENDING"}]).percent,0);
 });

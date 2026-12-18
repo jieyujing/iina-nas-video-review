@@ -2,7 +2,7 @@
 
 **Turn IINA into a lightweight video review workstation.** Browse ordinary local folders or mounted SMB folders, keep or delete videos, resume review progress, and pre-generate Timeline thumbnails as soon as playback loads.
 
-[简体中文](README.md) · **v0.2.96 Beta pre-release** · [GPL-3.0](LICENSE) · [Releases](https://github.com/jieyujing/iina-nas-video-review/releases)
+[简体中文](README.md) · **v0.2.97 Beta pre-release** · [GPL-3.0](LICENSE) · [Releases](https://github.com/jieyujing/iina-nas-video-review/releases)
 
 Multiple folders retain separate Review checkpoints; select one in the sidebar. Only one Review plays at a time. UNKNOWN deletion records remain intact and block new deletes without blocking non-destructive Review. Running or paused deletions still block starting a new Review. The sidebar explains why and offers a confirmed cancellation path for unissued deletion jobs; Add Folder still saves a bookmark without switching the active source.
 
@@ -17,6 +17,7 @@ Multiple folders retain separate Review checkpoints; select one in the sidebar. 
 | Review queue (v0.2.64 fix) | Natural EOF or scrubbing a verified loaded pending video to the last seconds or exact 100% records KEEP, including when mpv clears the URL before delivering a final time-position update. Stop, middle seeks, unrelated files and stale EOF are excluded. |
 | Full queue browsing | Scroll up/down to load adjacent bounded 120-row windows all the way through the Review queue, without changing playback or KEEP progress |
 | Resume (v0.2.89) | Saves KEEP decisions and queue progress locally; startup only shows saved progress, and explicit Resume re-verifies the original local folder or SMB share |
+| Directory history progress hint (v0.2.97) | Opening a directory with a saved Review record shows a history progress percentage at the top of the file list (processed KEEP/DELETED/MISSING over total); hidden when no history exists and refreshed live from Review state |
 | Sidebar auto-collapse (v0.2.90) | The plugin sidebar collapses after 5 seconds without pointer, scroll or keyboard interaction; activity resets the timer |
 | Hotkeys | Video Review: `K` Keep & Next, `D` delete active video; Directory mode: `D` delete selected child folder; `0` open Timeline |
 | Delete confirmation option | Optional persistent Skip delete confirmation switch in Review (off by default); failure dialogs and UNKNOWN safeguards remain in place |

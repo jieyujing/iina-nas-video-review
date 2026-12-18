@@ -3948,3 +3948,30 @@ test("detached UNKNOWN distinguishes missing source folders from unverified erro
  assert.equal(race.store.get("nasSMBVideoDeleteQueueV1"),raw);
  assert.deepEqual(race.deletedPaths,[]);
 });
+
+test("saved folder progress is reported as a live percentage only for reviewed directories",async()=>{
+ const localRoot="/private/tmp/iina-nas-review-fixture-progress";
+ const files=["a.mp4","b.mp4","c.mp4","d.mp4"].map(filename=>({filename,path:"/"+filename,isDir:false}));
+ const h=bootstrap({listOverride:p=>p===localRoot?files:[]});
+ await h.callbacks["review-ready"]();
+ const findFolder=root=>reviewState(h).resumeFolders.find(folder=>folder.root===root);
+ assert.equal(findFolder(localRoot),undefined,"no history must not fabricate progress");
+ await h.callbacks["review-start"]({path:localRoot});
+ assert.equal(findFolder(localRoot).percent,0);
+ assert.equal(findFolder(localRoot).processed,0);
+ assert.equal(h.callbacks["review-keep"]({}),true);
+ const initial=findFolder(localRoot);
+ assert.equal(initial.root,localRoot);
+ assert.equal(initial.kind,"local");
+ assert.equal(initial.total,4);
+ assert.equal(initial.kept,1);
+ assert.equal(initial.deleted,0);
+ assert.equal(initial.processed,1);
+ assert.equal(initial.percent,25);
+ assert.equal(h.callbacks["review-keep"]({}),true);
+ assert.equal(findFolder(localRoot).processed,2);
+ assert.equal(findFolder(localRoot).percent,50);
+ h.callbacks["review-exit"]({});
+ assert.equal(findFolder(localRoot).percent,50);
+ assert.equal(findFolder("/private/tmp/iina-nas-review-fixture-unrelated"),undefined);
+});

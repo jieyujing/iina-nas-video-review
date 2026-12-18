@@ -651,10 +651,14 @@ function reportReview(error = "") {
     lastKResult:reviewLastKResult,
     resumeAvailable:folders.size>0,
     reviewSwitchBlocked:reviewSwitchBlocked(),
-    resumeFolders:[...folders.values()].map(({root,smb,record})=>({
-      root,kind:smb?"smb":"local",total:record.entries.length,
-      kept:record.entries.filter(entry=>entry.status==="KEEP").length
-    })),
+    resumeFolders:[...folders.values()].map(({root,smb,record})=>{
+      const progress=ReviewProjection.reviewProgress(record.entries);
+      return {
+        root,kind:smb?"smb":"local",
+        total:progress.total,kept:progress.kept,deleted:progress.deleted,
+        processed:progress.processed,percent:progress.percent
+      };
+    }),
     autoResumeSuspended:reviewAutoResumeSuspended,
     nasBackupEnabled:nasBackupEnabled(),
     nasBackupStatus,

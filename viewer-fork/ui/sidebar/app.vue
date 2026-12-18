@@ -268,6 +268,12 @@
         </details>
       </div>
       <div v-else-if="activeTab" class="file-list">
+        <div v-if="activeFolderReviewProgress" class="resume-banner folder-review-progress"
+          role="status" aria-live="polite">
+          <strong>历史 Review 进度：{{ activeFolderReviewProgress.percent }}%</strong>
+          <p>当前目录已保存 Review：{{ activeFolderReviewProgress.processed }} / {{ activeFolderReviewProgress.total }} 个视频已处理
+            （KEEP {{ activeFolderReviewProgress.kept }}）。</p>
+        </div>
         <button v-if="activeTab.currentPath?.startsWith('/Volumes/') &&
           !reviewState.resumeAvailable && !reviewState.active"
           class="review-switch" @click="importNASReview">
@@ -399,6 +405,19 @@ export default {
         root:this.reviewState.resumeSource,kind:this.reviewState.resumeKind,
         kept:this.reviewState.resumeKept,total:this.reviewState.resumeTotal
       }:null;
+    },
+    activeFolderReviewProgress(){
+      const root=this.activeTab?.currentPath;
+      if(typeof root!=="string" || !root)return null;
+      const saved=this.savedReviewFolders.find(folder=>folder.root===root);
+      if(!saved || !Number.isInteger(saved.total) || saved.total<=0)return null;
+      const kept=Number.isInteger(saved.kept)?
+        Math.max(0,Math.min(saved.total,saved.kept)):0;
+      const processed=Number.isInteger(saved.processed)?
+        Math.max(kept,Math.min(saved.total,saved.processed)):kept;
+      const percent=Number.isInteger(saved.percent)&&saved.percent>=0&&saved.percent<=100?
+        saved.percent:Math.floor(processed/saved.total*100);
+      return {root,percent,processed,total:saved.total,kept};
     },
     reviewSwitchBusy(){
       return this.reviewState.reviewSwitchBlocked??
@@ -1453,7 +1472,17 @@ export default {
           reviewSwitchBlocked:typeof data.reviewSwitchBlocked==="boolean"?data.reviewSwitchBlocked:undefined,
           resumeFolders:Array.isArray(data.resumeFolders)?data.resumeFolders.filter(folder=>
             this.isSupportedResumeSource(folder?.root)&&Number.isInteger(folder.total)&&
-            Number.isInteger(folder.kept)):undefined,
+            Number.isInteger(folder.kept)).map(folder=>{
+              const total=Math.max(0,folder.total);
+              const kept=Math.max(0,Math.min(total,folder.kept));
+              const processed=Number.isInteger(folder.processed)?
+                Math.max(kept,Math.min(total,folder.processed)):kept;
+              const percent=Number.isInteger(folder.percent)&&
+                folder.percent>=0&&folder.percent<=100?
+                folder.percent:(total>0?Math.floor(processed/total*100):0);
+              return {root:folder.root,kind:folder.kind,
+                total,kept,processed,percent};
+            }):undefined,
           autoResumeSuspended:data.autoResumeSuspended===true,
           resumeTotal:Number.isInteger(data.resumeTotal)?data.resumeTotal:0,
           resumeKept:Number.isInteger(data.resumeKept)?data.resumeKept:0,

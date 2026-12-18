@@ -1368,3 +1368,53 @@ test("detached reconciliation remains unavailable until original path is inspect
  h.handlers["review-reconcile-detached-delete-result"]({id:"old",status:"ACKNOWLEDGED"});
  assert.match(h.state.detachedRecoveryNotice,/未删除或重试/);
 });
+
+test("opened directory shows saved Review progress percentage only when history exists",()=>{
+ const a="/Volumes/NAS/A", b="/Volumes/NAS/B";
+ const h=mount({savedTabs:JSON.stringify([
+   {id:1,name:"A",path:a,currentPath:a},
+   {id:2,name:"B",path:b,currentPath:b}
+ ])});
+ h.definition.mounted.call(h.state);
+ h.state.activeTabId=1;
+ h.handlers["review-state"]({active:false,resumeAvailable:false,resumeFolders:[]});
+ assert.equal(h.state.activeFolderReviewProgress,null,
+   "a directory without saved history must not show a progress hint");
+ h.handlers["review-state"]({active:false,resumeAvailable:true,resumeFolders:[
+   {root:a,kind:"smb",total:4,kept:1,deleted:1,processed:2,percent:50}
+ ]});
+ assert.equal(h.state.activeFolderReviewProgress.percent,50);
+ assert.equal(h.state.activeFolderReviewProgress.processed,2);
+ assert.equal(h.state.activeFolderReviewProgress.kept,1);
+ h.state.activeTabId=2;
+ assert.equal(h.state.activeFolderReviewProgress,null,
+   "switching to an unreviewed folder must hide the hint");
+ h.state.activeTabId=1;
+ h.state.activeTab.currentPath=a+"/Season 1";
+ assert.equal(h.state.activeFolderReviewProgress,null,
+   "entering a subfolder without its own history must hide the hint");
+ h.state.activeTab.currentPath=a;
+ h.handlers["review-state"]({active:false,resumeAvailable:true,resumeFolders:[
+   {root:a,kind:"smb",total:4,kept:3,deleted:0,processed:3,percent:75}
+ ]});
+ assert.equal(h.state.activeFolderReviewProgress.percent,75,
+   "live review-state updates must refresh the displayed percentage");
+ h.handlers["review-state"]({active:false,resumeAvailable:true,resumeFolders:[
+   {root:a,kind:"smb",total:2,kept:1}
+ ]});
+ assert.equal(h.state.activeFolderReviewProgress.percent,50,
+   "older payloads without processed still derive progress from KEEP");
+ h.handlers["review-state"]({active:false,resumeAvailable:true,resumeFolders:[
+   {root:a,kind:"smb",total:4,kept:1,processed:1,percent:999}
+ ]});
+ assert.equal(h.state.activeFolderReviewProgress.percent,25,
+   "out-of-range percent values are ignored");
+ const vue=fs.readFileSync(path.join(__dirname,"../ui/sidebar/app.vue"),"utf8");
+ const start=vue.indexOf('<div v-else-if="activeTab" class="file-list">');
+ const end=vue.indexOf('<div v-if="directoryMode" class="review-panel">',start);
+ const markup=vue.slice(start,end);
+ assert.ok(start>=0&&end>start);
+ assert.match(markup,/v-if="activeFolderReviewProgress"/);
+ assert.match(markup,/历史 Review 进度：\{\{ activeFolderReviewProgress\.percent \}\}%/);
+ assert.match(markup,/role="status"/);
+});
